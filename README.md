@@ -85,6 +85,12 @@ docs/
 
 ## 3. Architecture
 
+### Design by layer
+- **Network / link layer:** the laptop and the phones join the same Wi-Fi or hotspot, so they share one IPv4 subnet. The server listens on `0.0.0.0:3000` (every interface) and prints its LAN addresses, so phones reach it by typing `http://<laptop-ip>:3000`. There is no discovery service and nothing is configured on the phone. Requirements: the hotspot must not use client isolation, and the laptop firewall must allow port 3000 on private networks.
+- **Transport layer:** one long-lived **TCP** connection per device, upgraded to a WebSocket (full duplex, so the server can push messages with no polling). TCP gives in-order, reliable bytes, and WebSocket framing keeps message boundaries. On top of that, the app adds what TCP cannot do across a disconnect: heartbeats on both sides, reconnect, and outbox + ACK + `sync`.
+- **Application layer:** two protocols (JSON and text, Section 4) carry the same packets. HTTP is used only to load the page and for `/metrics`.
+
+### Main mechanisms
 - **Transport:** every client keeps one WebSocket (over TCP) to `ws://<laptop>:3000/?proto=json|text`. WebSocket keeps message boundaries, so one frame is always exactly one packet and two packets are never merged or split.
 - **Server is protocol-agnostic:** `server/protocols.js` decodes each frame into one internal packet `{ type, ...fields }`, and encodes replies in **the receiver's** protocol. `wsServer.js` only sees packets.
 - **Many devices per user:** `clients` is a `Map<username, Set<connection>>`. A message goes to every open device of the receiver and to the sender's other devices.
@@ -101,6 +107,23 @@ docs/
   - Retries wait 0.5 s, 1 s, 2 s, then 3 s at most. A connection attempt that hangs for 5 s is abandoned.
   - After it reconnects, the client logs in again with the saved credentials, syncs, and resends its outbox, with no user action.
 - **Dead phones on the server:** the server sends a WebSocket ping every 3 s and drops a socket that did not answer the previous one. A phone that vanished leaves the active-connection count within 3–6 s. A closed tab leaves at once. One socket closing only removes that socket, and all others keep working.
+
+### User interface ("Neon Wave")
+- An 80s synthwave theme: night sky, striped sun, a moving neon grid and palm silhouettes. Everything is drawn with CSS/SVG, with **no images or web fonts**, so it loads instantly even on a hotspot with no internet. Animations stop if the phone's "reduce motion" setting is on.
+- **Phones:** one screen at a time (chat list, then the conversation). **Laptops:** both panes side by side.
+- **Chat list:**
+  - a separate chat log per user and per group, with a coloured avatar (the same colour for a name on every device)
+  - last-message preview and time
+  - unread badge and the unread total in the tab title
+  - a search box
+- **Conversation:**
+  - day separators and a pop-in animation for new messages only
+  - sender names in groups, each in that user's own colour
+  - status ticks: `…` sending, `✓` saved on the server, `⚠` failed
+  - multi-line messages that are shown exactly as typed (`white-space: pre-wrap`, `textContent`, so no HTML injection)
+  - Arabic shown right-to-left automatically (`dir="auto"`)
+- **Connection feedback:** a green or red dot and an **"Offline · reconnecting…"** banner while the connection is down. Messages typed meanwhile stay queued and send by themselves.
+- **Protocol picker** on the login screen, and a JSON / TEXT tag next to your name.
 
 ---
 
@@ -157,7 +180,7 @@ One line per frame: `COMMAND|field1|field2|...`. Fields are positional, and an e
 | | JSON (A) | Text (B) |
 |---|---|---|
 | Format | Self-describing (field names in every packet) | Positional (meaning comes from the position) |
-| Size per chat message | 94.6 B up, 196.4 B down | 55.6 B up, 117.4 B down (**~41% smaller**) |
+| Size per chat message | 94.6 B up, 198.4 B down | 57.6 B up, 123.4 B down (**~39–40% smaller**) |
 | Special characters | Escaped by JSON (`\"`, `\n`, `\\`) | Not escaped. Free text is last, and names cannot contain `|` |
 | A list (sync reply) | One frame: `history` with an array | Many `MSG` frames + a `HISTORY_END` marker |
 | Adding a field | Easy, and old clients ignore it | Changes positions, so both sides must change together |
@@ -198,27 +221,38 @@ Latency is the same for both (Section 6). The real trade-off is **bandwidth agai
 
 ## 6. Performance evaluation
 
+All numbers come from `tests/loadTest.js` (`npm run test:load`) and are saved in `tests/loadTestResults.json`.
+
 **Setup (method)**
-- `tests/loadTest.js` connects N simulated clients (N = 2, 5, 20) to the server, once with JSON and once with text.
-- Every client sends **50 direct messages**, one every 50 ms, to the next client in a ring. That is about 20 msg/s per client, all sending at the same time.
+- **Clients:** N simulated clients (N = 2, 5, 20) connect over WebSocket, once with JSON and once with text.
+- **Load:** every client sends **50 direct messages**, one every 50 ms, to the next client in a ring. That is about 17–20 msg/s per client, all sending at the same time.
 - **Message size:** the text is `load test message <k>` (19–20 bytes). A full JSON packet is about 95 bytes.
-- **Distance:** server and clients run on the same laptop (loopback, `localhost`), so these numbers show the cost of the server and protocol, without Wi-Fi delay. Run `HOST=<laptop-ip> node tests/loadTest.js` from another machine to measure over Wi-Fi.
-- **Samples:** 100, 250 and 1000 messages per scenario. A warm-up run is not counted.
-- **Latency** is measured from just before `send()` to when the receiver gets the message. **Bytes** come from the server's `/metrics` counters, read before and after the run.
+- **Distance:** server and clients run on the same laptop (loopback, `localhost`), so these numbers show the cost of the server and protocol, without Wi-Fi delay. Run `HOST=<laptop-ip> npm run test:load` from another machine to measure over Wi-Fi.
+- **Samples:** every scenario is run **3 times** and the table shows the mean. That is 300 / 750 / 3000 messages per row. A warm-up run is not counted.
+- **Measured:** **latency** from just before `send()` until the receiver gets the message. **Bytes** come from the server's `/metrics` counters, read before and after each run.
 
-**Results** (`tests/loadTestResults.json`)
+**Results: protocols and number of clients**
 
-| Protocol | Clients | Messages | Avg latency (ms) | p95 (ms) | Max (ms) | Throughput (msg/s) | Lost | Dup | Bytes in / msg | Bytes out / msg |
-|:--|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|
-| JSON | 2 | 100 | 2.91 | 3.87 | 17.9 | 34.7 | 0 | 0 | 94.6 | 196.4 |
-| JSON | 5 | 250 | 4.21 | 8.76 | 36.3 | 85.5 | 0 | 0 | 94.6 | 196.4 |
-| JSON | 20 | 1000 | 11.79 | 22.85 | 29.5 | 348.0 | 0 | 0 | 95.6 | 199.5 |
-| Text | 2 | 100 | 2.19 | 3.26 | 7.1 | 34.5 | 0 | 0 | 55.6 | 117.4 |
-| Text | 5 | 250 | 6.18 | 27.92 | 66.4 | 87.4 | 0 | 0 | 55.6 | 117.4 |
-| Text | 20 | 1000 | 13.33 | 33.26 | 77.2 | 345.2 | 0 | 0 | 56.6 | 119.4 |
+| Protocol | Clients | Messages | Avg latency (ms) | p95 (ms) | Throughput (msg/s) | Lost | Dup | Bytes in / msg | Bytes out / msg |
+|:--|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|
+| JSON | 2 | 300 | 5.27 | 12.84 | 33.8 | 0 | 0 | 94.6 | 198.4 |
+| JSON | 5 | 750 | 4.40 | 8.74 | 85.0 | 0 | 0 | 94.6 | 198.4 |
+| JSON | 20 | 3000 | 10.43 | 18.88 | 337.9 | 0 | 0 | 96.3 | 203.7 |
+| Text | 2 | 300 | 4.29 | 8.45 | 33.9 | 0 | 0 | 57.6 | 123.4 |
+| Text | 5 | 750 | 4.86 | 10.44 | 84.1 | 0 | 0 | 57.6 | 123.4 |
+| Text | 20 | 3000 | 10.01 | 18.28 | 336.5 | 0 | 0 | 58.6 | 125.4 |
+
+**Results: additional feature, group chat vs. direct message** (JSON, one sender, 50 messages one every 50 ms, 3 runs)
+
+| Mode | Members | Receivers | Deliveries | Avg latency (ms) | p95 (ms) | Until **all** members have it (ms) | Lost / Dup | Server bytes out / msg |
+|:--|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|
+| Direct | 2 | 1 | 150 | 2.58 | 5.07 | 2.58 | 0 / 0 | 191 |
+| Group | 2 | 1 | 150 | 3.15 | 4.85 | 3.15 | 0 / 0 | 179 |
+| Group | 5 | 4 | 600 | 2.99 | 5.17 | 3.03 | 0 / 0 | 580 |
+| Group | 20 | 19 | 2850 | 3.40 | 6.37 | 3.86 | 0 / 0 | 2584 |
 
 **What the results mean**
-1. **Latency grows with the number of clients, not with the protocol.** The average goes from about 2–3 ms (2 clients) to about 12–13 ms (20 clients), because one Node.js thread handles every socket and also writes each message to SQLite. Even the worst p95 (33 ms) is far below the 1 s the rubric allows. JSON and text are within run-to-run noise of each other: encoding a ~100-byte packet takes microseconds, so the time goes to the network stack and the disk.
-2. **Throughput equals the offered load.** The clients offer about 17 msg/s each (the 50 ms gap plus timer overhead), and the server delivered all of it: 34.7, 85.5 and 348 msg/s for 2, 5 and 20 clients. It rises in step with the client count because the load rises. This shows the server was **not saturated** at 20 clients, not that it gets faster with more clients.
-3. **Bandwidth: text is about 41% smaller in both directions** (55.6 B against 94.6 B up, 117.4 B against 196.4 B down). This is the real difference between the protocols, because text leaves out the field names, braces and quotes. "Out" is larger than "in" because each message makes two packets (the ACK to the sender and the delivery to the receiver). It grows by 1 byte at 20 clients only because the usernames are longer.
-4. **Reliability:** 0 lost and 0 duplicated in all 2,700 messages.
+1. **Latency (scalability):** it stays at about 4–5 ms for 2–5 clients and about doubles to about 10 ms at 20 clients. One Node.js thread serves every socket and writes each message to SQLite, so more clients sending at once means a longer queue. The ~1 ms differences between 2 and 5 clients are within run-to-run noise (timer resolution, garbage collection). Even the worst p95 (19 ms) is far below the 1 s the rubric allows.
+2. **Throughput:** it equals the offered load (about 17 msg/s per client: the 50 ms gap plus timer overhead), so 34, 85 and 337 msg/s for 2, 5 and 20 clients. It rises because the load rises. This shows the server was **not saturated** at 20 clients, not that it gets faster with more clients. 0 lost and 0 duplicated in all 8,100 messages.
+3. **Protocol comparison (bandwidth):** text is about **39–40% smaller** in both directions (57.6 B against 94.6 B up, 123.4 B against 198.4 B down), because it has no field names, braces or quotes. Latency is the same for both: encoding ~100 bytes takes microseconds, so the time goes to the network stack and the disk. "Out" is about twice "in" because each message makes two packets: the ACK to the sender and the delivery to the receiver.
+4. **Group chat vs. direct (additional feature):** latency barely changes with group size. Even with 19 receivers, the last member has the message 3.9 ms after it was sent, against 2.6 ms for a direct message, because the server stores the message **once** and then loops over the members' sockets in memory. The cost that grows is **bandwidth**: about 48 B for the ACK plus ~133 B per receiver, so it grows linearly with the member count. That is the trade-off of server-side fan-out (one upload from the phone, N downloads from the server). The database cost does not grow, because of the one-stored-copy design.

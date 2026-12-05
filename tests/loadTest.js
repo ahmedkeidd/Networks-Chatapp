@@ -14,6 +14,7 @@ const PORT = 3000;
 const MSGS_PER_CLIENT = 50;        // messages each client sends
 const INTERVAL_MS = 50;            // pause between a client's messages
 const CLIENT_COUNTS = [2, 5, 20];  // 1 client can't chat alone, so 2 is the smallest conversation
+const REPEATS = 3;                 // every scenario runs 3 times; the table shows the mean (less noise)
 const PROTOCOLS = ['json', 'text'];
 const RUN_ID = Math.random().toString(36).slice(2, 7);
 
@@ -103,6 +104,20 @@ const percentile = (a, p) => {
 };
 const r2 = (n) => Number(n.toFixed(2));
 
+/** Run a scenario REPEATS times. Counts (sent, lost, duplicates...) are summed, everything else averaged. */
+async function repeated(run) {
+  const runs = [];
+  for (let i = 0; i < REPEATS; i++) runs.push(await run());
+  const SUM = new Set(['sent', 'delivered', 'lost', 'duplicates', 'deliveries', 'deliveriesExpected']);
+  const out = { ...runs[0], runs: REPEATS };
+  for (const [k, v] of Object.entries(runs[0])) {
+    if (typeof v !== 'number') continue;
+    const vals = runs.map((r) => r[k]);
+    out[k] = SUM.has(k) ? vals.reduce((a, b) => a + b, 0) : r2(avg(vals));
+  }
+  return out;
+}
+
 // ---- one test run ----
 async function runScenario(proto, numClients, msgsPerClient, intervalMs) {
   const scenarioNo = ++scenarioCounter;
@@ -180,6 +195,78 @@ async function runScenario(proto, numClients, msgsPerClient, intervalMs) {
   };
 }
 
+// ---- additional-feature comparison: group chat fan-out vs one direct message ----
+// One sender sends GROUP_MSGS messages (one every INTERVAL_MS), either as direct messages to one
+// receiver ('dm') or to a group of `members` people ('group'). JSON protocol for all runs.
+// Measures latency per receiver, time until EVERY member has the message, and server bytes per message.
+const GROUP_MSGS = 50;
+const GROUP_SIZES = [2, 5, 20];
+
+async function runGroupScenario(mode, members) {
+  const scenarioNo = ++scenarioCounter;
+  const names = Array.from({ length: members }, (_, i) => `lt${RUN_ID}_g${scenarioNo}_u${i}`);
+  const clients = await Promise.all(names.map((n) => setupClient('json', n)));
+  const sender = clients[0];
+  let roomId = null;
+
+  if (mode === 'group') {
+    const created = waitFor(sender, (r) => r.includes('room_ok'));
+    sender.socket.send(JSON.stringify({ type: 'create_room', name: `g${RUN_ID}${scenarioNo}` }));
+    roomId = JSON.parse(await created).id;
+    await Promise.all(clients.slice(1).map((c) => {
+      const joined = waitFor(c, (r) => r.includes('join_ok'));
+      c.socket.send(JSON.stringify({ type: 'join_room', room: roomId }));
+      return joined;
+    }));
+  }
+
+  const before = await getMetrics();
+  const sentAt = new Map();
+  const perMsg = new Map();          // id -> { got: Set(receiver index), last: time the last receiver got it }
+  const latencies = [];
+  let duplicates = 0;
+  const receivers = mode === 'group' ? clients.slice(1) : [clients[1]];
+
+  receivers.forEach((c, ri) => {
+    c.onData = (raw) => {
+      const m = parseIncoming('json', raw);
+      const t = sentAt.get(m.id);
+      if (m.kind !== 'message' || t === undefined) return;
+      const rec = perMsg.get(m.id);
+      if (rec.got.has(ri)) { duplicates++; return; }
+      rec.got.add(ri); rec.last = now();
+      latencies.push(now() - t);
+    };
+  });
+
+  for (let k = 0; k < GROUP_MSGS; k++) {
+    const id = `${RUN_ID}-g${scenarioNo}-${k}`;
+    sentAt.set(id, now()); perMsg.set(id, { got: new Set(), last: 0 });
+    const pkt = mode === 'group'
+      ? { type: 'message', id, room: roomId, text: 'group test message ' + k }
+      : { type: 'message', id, to: names[1], text: 'group test message ' + k };
+    sender.socket.send(JSON.stringify(pkt));
+    await wait(INTERVAL_MS);
+  }
+  const expected = GROUP_MSGS * receivers.length;
+  const deadline = now() + 3000;
+  while (latencies.length < expected && now() < deadline) await wait(50);
+
+  const after = await getMetrics();
+  const allMembers = [...perMsg.entries()]
+    .filter(([, r]) => r.got.size === receivers.length).map(([id, r]) => r.last - sentAt.get(id));
+  clients.forEach((c) => c.socket.close());
+  await wait(300);
+
+  return {
+    mode, members, receivers: receivers.length, sent: GROUP_MSGS,
+    deliveriesExpected: expected, deliveries: latencies.length, lost: expected - latencies.length, duplicates,
+    avgLatencyMs: r2(avg(latencies)), p95LatencyMs: r2(percentile(latencies, 95)),
+    avgAllMembersMs: r2(avg(allMembers)),                                   // until the LAST member has it
+    bytesOutPerMsg: r2((after.byProtocol.json.bytesOut - before.byProtocol.json.bytesOut) / GROUP_MSGS)
+  };
+}
+
 (async () => {
   console.log(`Load test against ${HOST}:${PORT}  (${MSGS_PER_CLIENT} msgs per client, ${INTERVAL_MS} ms apart)\n`);
 
@@ -190,15 +277,20 @@ async function runScenario(proto, numClients, msgsPerClient, intervalMs) {
   for (const proto of PROTOCOLS) {
     for (const n of CLIENT_COUNTS) {
       console.log(`Running ${proto.toUpperCase()} with ${n} clients...`);
-      results.push(await runScenario(proto, n, MSGS_PER_CLIENT, INTERVAL_MS));
+      results.push(await repeated(() => runScenario(proto, n, MSGS_PER_CLIENT, INTERVAL_MS)));
     }
   }
 
   console.log('\n=== RESULTS ===');
   console.table(results);
 
+  console.log('\nGroup chat vs direct message (JSON)...');
+  const groupComparison = [await repeated(() => runGroupScenario('dm', 2))];
+  for (const n of GROUP_SIZES) groupComparison.push(await repeated(() => runGroupScenario('group', n)));
+  console.table(groupComparison);
+
   const out = path.join(__dirname, 'loadTestResults.json');
-  fs.writeFileSync(out, JSON.stringify({ host: HOST, date: new Date().toISOString(), results }, null, 2));
+  fs.writeFileSync(out, JSON.stringify({ host: HOST, date: new Date().toISOString(), results, groupComparison }, null, 2));
   console.log('Saved to', out);
 
   const final = await getMetrics();

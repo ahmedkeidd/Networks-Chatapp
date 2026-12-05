@@ -150,8 +150,13 @@ function sendRaw(p) {
   if (S.ws && S.ws.readyState === 1) { S.ws.send(CODEC.encode(p)); return true; }
   return false;
 }
-/** Update the green/red connection dot. */
-function updateConn() { $('conn').classList.toggle('on', S.connected && S.loggedIn); }
+/** Update the green/red connection dot and the "offline" banner. */
+function updateConn() {
+  const online = S.connected && S.loggedIn;
+  $('conn').classList.toggle('on', online);
+  // Banner only while the chat screen is open and we are not connected (e.g. airplane mode)
+  $('netBanner').classList.toggle('hidden', online || !S.user || $('app').classList.contains('hidden'));
+}
 
 /**
  * Liveness check. After airplane mode the browser may still think the socket is open.
@@ -201,7 +206,8 @@ function onPacket(p) {
       break;
 
     case 'message':                           // a live message from someone else
-      addMessage(p, true); save(); renderAll();
+      if (addMessage(p, true) && p.from !== S.user && navigator.vibrate) navigator.vibrate(30);  // small buzz on phones
+      save(); renderAll();
       break;
 
     case 'ack': {                             // server saved our message: it is no longer "pending"
@@ -256,6 +262,7 @@ function onError(text) {
     S.user = S.pass = null;
     try { localStorage.removeItem('chat:session'); } catch { /* ignore */ }
     $('app').classList.add('hidden'); $('auth').classList.remove('hidden');
+    document.body.classList.remove('in-app'); updateConn();
     return setAuthStatus('Wrong username or password', true);
   }
   if (!S.loggedIn) setAuthStatus(text, true);
@@ -324,6 +331,7 @@ function logout() {
   S.user = S.pass = null; S.loggedIn = false; S.active = null;
   S.ws.close();                              // the server drops our session; connect() reopens a clean socket
   $('app').classList.add('hidden'); $('auth').classList.remove('hidden');
+  document.body.classList.remove('in-app'); updateConn();
   $('password').value = ''; setAuthStatus('Logged out.');
 }
 
@@ -332,16 +340,44 @@ function logout() {
 
 /** Switch from the login screen to the main app. */
 function showApp() {
+  const firstTime = $('app').classList.contains('hidden');
   $('auth').classList.add('hidden'); $('app').classList.remove('hidden');
+  document.body.classList.add('in-app');                           // dims the animated background
   $('me').textContent = S.user;
   $('protoTag').textContent = PROTO;
-  renderAll();
+  if (firstTime) {                                                 // chat list slides in once, not on every update
+    $('chatList').classList.add('intro');
+    setTimeout(() => $('chatList').classList.remove('intro'), 800);
+  }
+  renderAll(); updateConn();
 }
 /** Display name of a chat key: '# group' for groups, the username for direct chats. */
 function chatName(c) { return c.startsWith('r:') ? '# ' + (S.rooms.get(Number(c.slice(2))) || c) : c.slice(2); }
 /** All messages of one chat, oldest first (server order). */
 function chatMsgs(c) {
   return [...S.msgs.values()].filter((m) => chatOf(m) === c).sort(order);
+}
+/** A stable colour (hue 0-359) from a name, so each user/group always has the same avatar colour. */
+function hue(name) {
+  let h = 0;
+  for (const ch of name) h = (h * 31 + ch.codePointAt(0)) % 360;
+  return h;
+}
+/** Avatar element: first letter on a neon gradient; groups get a rounded square. */
+function avatar(c, cls = 'avatar') {
+  const name = chatName(c).replace('# ', '');
+  const a = el('div', cls + (c.startsWith('r:') ? ' group' : ''), (name[0] || '?').toUpperCase());
+  a.style.setProperty('--h', hue(name));
+  return a;
+}
+const timeOf = (ts) => new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+/** "Today", "Yesterday" or a date, used for the separators between days. */
+function dayLabel(ts) {
+  const d = new Date(ts), today = new Date();
+  const yest = new Date(); yest.setDate(today.getDate() - 1);
+  if (d.toDateString() === today.toDateString()) return 'Today';
+  if (d.toDateString() === yest.toDateString()) return 'Yesterday';
+  return d.toLocaleDateString([], { day: 'numeric', month: 'short', year: 'numeric' });
 }
 function renderAll() { renderChatList(); renderMessages(); }
 
@@ -351,42 +387,75 @@ function renderChatList() {
   const last = {}; keys.forEach((k) => { last[k] = chatMsgs(k).pop(); });
   const rank = (k) => (last[k] ? (last[k].seq ?? Number.MAX_SAFE_INTEGER) : -1);   // newest message = highest seq
   keys.sort((a, b) => rank(b) - rank(a));
+  const q = $('search').value.trim().toLowerCase();               // search box filter
+  const shown = q ? keys.filter((k) => chatName(k).toLowerCase().includes(q)) : keys;
   const ul = $('chatList'); ul.textContent = '';
-  $('emptyList').classList.toggle('hidden', keys.length > 0);
-  for (const k of keys) {
+  $('emptyList').textContent = q ? 'No chat matches "' + q + '"' : 'No chats yet. Tap ＋ to start one.';
+  $('emptyList').classList.toggle('hidden', shown.length > 0);
+  shown.forEach((k, i) => {
     const li = document.createElement('li');
+    li.style.setProperty('--i', i);                                // stagger for the intro animation
     if (k === S.active) li.className = 'active';
-    const av = el('div', 'avatar', chatName(k).replace('# ', '')[0].toUpperCase());  // first letter as avatar
     const info = el('div', 'info');
-    const pv = el('div', 'preview', last[k] ? last[k].text : 'No messages yet');
+    const top = el('div', 'top-line');
+    top.append(el('span', 'name', chatName(k)));
+    if (last[k]) top.append(el('span', 'time', timeOf(last[k].ts)));
+    const m = last[k];
+    const who = m && k.startsWith('r:') ? (m.from === S.user ? 'You: ' : m.from + ': ') : m && m.from === S.user ? 'You: ' : '';
+    const pv = el('div', 'preview', m ? who + m.text : 'No messages yet');
     pv.dir = 'auto';
-    info.append(el('div', 'name', chatName(k)), pv);
-    li.append(av, info);
+    info.append(top, pv);
+    li.append(avatar(k), info);
     if (S.unread[k]) li.append(el('span', 'badge', S.unread[k]));
     li.onclick = () => openChat(k);
     ul.append(li);
-  }
+  });
+  // unread total in the browser tab title, e.g. "(3) Neon Wave"
+  const unread = Object.values(S.unread).reduce((a, b) => a + b, 0);
+  document.title = (unread ? '(' + unread + ') ' : '') + 'Neon Wave';
 }
+
+let renderedChat = null;          // which chat is on screen (to know when it changed)
+const onScreen = new Set();       // message keys already drawn, so only NEW ones get the pop-in animation
 
 /** Draw the messages of the open chat. */
 function renderMessages() {
   const box = $('messages'); box.textContent = '';
-  if (!S.active) return;
-  $('chatTitle').textContent = chatName(S.active);
+  $('chatPane').classList.toggle('no-chat', !S.active);
+  if (!S.active) { $('chatTitle').textContent = 'Select a chat'; $('chatSub').textContent = ''; return; }
   const isRoom = S.active.startsWith('r:');
+  const firstDraw = renderedChat !== S.active;                     // just opened: draw without animations
+  renderedChat = S.active;
+  $('chatTitle').textContent = chatName(S.active);
+  $('chatSub').textContent = isRoom ? 'Group chat' : 'Direct message';
+  const av = avatar(S.active, 'avatar small'); av.id = 'chatAvatar';
+  $('chatAvatar').replaceWith(av);
+
+  let lastDay = null;
   for (const m of chatMsgs(S.active)) {
-    const mine = m.from === S.user;
-    const d = el('div', 'msg' + (mine ? ' mine' : '') + (m.failed ? ' failed' : ''));
-    if (isRoom && !mine) d.append(el('div', 'who', m.from));       // show sender name in groups
+    const day = dayLabel(m.ts);
+    if (day !== lastDay) { box.append(el('div', 'day', day)); lastDay = day; }   // separator between days
+    const k = keyOf(m), mine = m.from === S.user;
+    const d = el('div', 'msg' + (mine ? ' mine' : '') + (m.failed ? ' failed' : '') +
+                        (!firstDraw && !onScreen.has(k) ? ' enter' : ''));
+    onScreen.add(k);
+    if (isRoom && !mine) {                                         // show sender name in groups, in their colour
+      const w = el('div', 'who', m.from); w.style.setProperty('--h', hue(m.from)); d.append(w);
+    }
     const body = el('div', 'body', m.text);                        // textContent, not innerHTML: no HTML injection
     body.dir = 'auto';                                             // Arabic shows right-to-left, English left-to-right
     d.append(body);
-    const time = new Date(m.ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
     // status: … sending, ✓ saved on server, ⚠ failed
-    d.append(el('div', 'meta', time + (m.failed ? ' ⚠ not sent' : m.pending ? ' …' : mine ? ' ✓' : '')));
+    const meta = el('div', 'meta', timeOf(m.ts));
+    if (m.failed) meta.append(el('span', 'tick', '⚠ not sent'));
+    else if (m.pending) meta.append(el('span', 'tick pending', '…'));
+    else if (mine) meta.append(el('span', 'tick sent', '✓'));
+    d.append(meta);
     box.append(d);
   }
-  box.scrollTop = box.scrollHeight;                                // jump to the newest message
+  if (firstDraw) for (const m of chatMsgs(S.active)) onScreen.add(keyOf(m));
+  box.style.scrollBehavior = firstDraw ? 'auto' : '';              // jump on open, glide for new messages
+  box.scrollTop = box.scrollHeight;                                // show the newest message
 }
 
 /** Draw the "join group" list in the popup (groups I'm not in yet). */
@@ -432,6 +501,7 @@ $('registerBtn').onclick = () => {
   if (!sendRaw({ type: 'register', username: c.username, password: c.password })) setAuthStatus('Not connected yet…', true);
 };
 $('logoutBtn').onclick = logout;
+$('search').addEventListener('input', renderChatList);
 $('backBtn').onclick = () => { S.active = null; $('app').classList.remove('chat-open'); renderAll(); };
 
 // Message box: a <textarea>, so messages can have several lines.
