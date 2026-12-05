@@ -1,190 +1,224 @@
 # Real-Time Client-Server Messaging System (CSEN 503)
 
-A full-stack, mobile-friendly real-time messaging application built on **Node.js**, **WebSockets (`ws`)**, and **SQLite (`node:sqlite`)**. Designed for local Wi-Fi deployment where a laptop hosts the central server and team members connect via mobile phones or browsers.
+**Team:** Ahmed Eid, Marly Maged, Ahmed Ehab, Rany Rafik
+
+A real-time chat app for phones and laptops on the same Wi-Fi. A laptop runs the server. Each phone opens a web page, and chats one-to-one or in groups.
+
+- **Server:** Node.js, Express (serves the page) and `ws` (WebSocket server), with SQLite (`node:sqlite`) for storage.
+- **Client:** a plain HTML/CSS/JS web app. No build step and nothing to install on the phone.
+- **Two application-layer protocols** run on the same server at the same time: **JSON** (Protocol A) and a **pipe-delimited text protocol** (Protocol B). A JSON phone and a text phone can chat with each other.
+- **Additional features (the two we chose):** 1) Registration and persistent storage, 2) Group chat.
+- **Live server metrics** at `/metrics.html`: active connections, online users, messages/s, bytes/s, average latency.
 
 ---
 
-## 1. Architecture & IP Stack Design Decisions
+## 1. How to run
 
-### Network & Link Layer
-* **Local Wi-Fi Discovery:** The HTTP and WebSocket server binds to `0.0.0.0:3000` (`server/index.js`), listening on all network interfaces so any mobile client on the same subnet/Wi-Fi router can reach it via the laptop's LAN IPv4 address.
-* **Resilient Reconnection:** If a phone drops Wi-Fi or switches networks, `client/app.js` uses **exponential back-off** (`0.5s → 1s → 2s → ... → 10s max`) to re-establish the connection and automatically re-authenticates from memory.
+### Requirements
+- **Node.js 22.13 or newer.** `node:sqlite` is built in from 22.13 with no flag. Check with `node --version`.
+- The laptop and all phones on the **same Wi-Fi or hotspot**. Some hotspots block devices from reaching each other (client isolation), so test with your own hotspot before the demo.
 
-### Transport Layer
-* **Persistent Full-Duplex TCP/WebSocket:** Built over WebSockets (`ws`) for low-overhead, bi-directional message streaming without HTTP polling.
-* **Dead-Socket Detection (Heartbeat):** Every 15 seconds (`server/wsServer.js`), the server sends a WebSocket `ping` frame. Sockets that fail to respond with `pong` are terminated (`s.terminate()`), freeing resources and accurately tracking round-trip time (RTT).
-* **Fault Isolation:** Each client socket is tracked inside a `Map<username, Set<client>>`. Disconnecting or terminating one socket only removes that specific device from the set without disrupting other active sessions or the user's other logged-in devices.
-* **Zero Message Loss & Zero Duplication:**
-  * **Client Outbox & ACKs:** Every outgoing message receives a client-generated unique ID (`user-timestamp-random`). It is rendered immediately as *pending* (`…`), saved to `localStorage`, and pushed to an `outbox`. On reconnect, un-ACKed messages are automatically flushed.
-  * **Server-Side Deduplication:** SQLite enforces `UNIQUE (sender, id)` on the `messages` table. If a retried message arrives twice, `db.saveMessage()` catches the constraint violation, skips re-broadcasting to recipients, and re-sends the original `ack` + sequence number (`seq`).
-  * **Offline Synchronization (`sync`):** Every persisted message receives a monotonically increasing `seq` (`INTEGER PRIMARY KEY AUTOINCREMENT`). Upon login/reconnect, the client sends `{ type: 'sync', lastSeq }`, and the server returns all missed direct and group messages with `seq > lastSeq`.
+### Start the server (laptop)
+```bash
+npm install
+npm start            # same as: node server/index.js
+```
+The server prints the addresses to use:
+```
+Server on port 3000
+  Chat (this laptop):   http://localhost:3000
+  Chat (phones):        http://192.168.1.15:3000
+  Live metrics:         http://localhost:3000/metrics.html
+  Text protocol:        add ?proto=text to the chat URL
+```
+If phones cannot connect, allow Node.js through the Windows firewall on **private** networks (Windows Security → Firewall → Allow an app through firewall). To use another port, run `PORT=4000 npm start`.
 
-### Application Layer
-* **Dual Application-Layer Protocols:** Supports two interchangeable wire protocols over the same WebSocket server (`?proto=json` or `?proto=text`), allowing clients using different encodings to chat seamlessly in real time.
-* **Real-Time Observability:** Exposes a live `GET /metrics` HTTP endpoint (`server/metrics.js`) reporting active connections, online users, per-protocol byte/message counters, throughput (`messagesPerSecond`, `bytesInPerSecond`, `bytesOutPerSecond`), error counts, and average WebSocket ping RTT.
+### Connect the phones
+1. On each phone, open `http://<laptop-ip>:3000` in Chrome or Safari. Nothing is edited on the phone.
+2. Pick the protocol on the login screen (**JSON** or **Text**). This reloads the page with `?proto=json` or `?proto=text`. The protocol in use is shown next to your name.
+3. Type a username and password and tap **Register**. Later, use **Log in**.
+4. Tap **＋** to start a chat with a username, create a group, or join a group.
+5. To type several lines: on a phone, **Enter** adds a new line and the **Send** button sends. On a computer, **Enter** sends and **Shift+Enter** adds a new line.
 
----
+### Live metrics (laptop)
+Open `http://localhost:3000/metrics.html`. It updates every second with no reload. A value flashes yellow when it changes. The raw JSON is at `/metrics`.
 
-## 2. Application-Layer Protocol Implementations
+### Tests (server must be running)
+```bash
+npm test             # db unit tests + WebSocket integration tests (both protocols)
+npm run test:load    # load test: 2 / 5 / 20 clients x JSON / text -> tests/loadTestResults.json
+```
+`tests/wsTest.js` also sends the special-character message (Arabic, quotes, braces, `|`, `\`, typed `\n` and `\t`, real new lines) across both protocols, and a burst of 20 numbered messages. It checks that nothing is lost, duplicated, reordered or changed.
 
-The server selects the codec per connection using the URL query parameter (`ws://<host>:3000/?proto=json` by default, or `?proto=text`) via `server/protocols.js`. Both codecs decode incoming frames into a unified internal packet structure so `wsServer.js` remains protocol-agnostic and translates transparently between JSON and Text clients.
-
-### Protocol A: JSON Protocol (`?proto=json`)
-* **Format:** Self-describing UTF-8 JSON objects (`JSON.stringify` / `JSON.parse`).
-* **Advantages:** Native browser support, extensible schema, and safe handling of arbitrary characters (including `|`, newlines, and emojis) without escaping.
-* **Packet Syntax:**
-  * **Auth:** `{"type":"register","username":"alice","password":"pw"}` | `{"type":"login","username":"alice","password":"pw"}`
-  * **Direct Message:** `{"type":"message","id":"m1","to":"bob","text":"hello"}`
-  * **Group Message:** `{"type":"message","id":"m2","room":1,"text":"hi room"}`
-  * **Rooms & Sync:** `{"type":"create_room","name":"team"}` | `{"type":"join_room","room":1}` | `{"type":"list_rooms"}` | `{"type":"sync","lastSeq":42}`
-  * **Server Replies:** `{"type":"ack","id":"m1","seq":10}` | `{"type":"message","id":"m1","from":"alice","to":"bob","room":null,"text":"hello","ts":1700000000,"seq":10}` | `{"type":"history","messages":[...]}` | `{"type":"error","text":"..."}`
-
-### Protocol B: Custom Pipe-Delimited Text Protocol (`?proto=text`)
-* **Format:** Compact, positional ASCII/UTF-8 strings delimited by `|` (`COMMAND|arg1|arg2|...`).
-* **Advantages:** Eliminates JSON structural overhead (`{ }`, `" "`, field names), reducing bandwidth by **~41%** per message.
-* **Delimiter Safety:** Usernames (`NAME_OK`), room names (`ROOM_OK`), and message IDs (`ID_OK`) are validated by regex to disallow `|`. Message bodies use `p.slice(3).join('|')` during decoding so `|` characters inside message text are preserved intact.
-* **Packet Syntax:**
-  * **Client → Server:**
-    * `REGISTER|<username>|<password>`
-    * `LOGIN|<username>|<password>`
-    * `DM|<id>|<to>|<text>`
-    * `ROOM|<id>|<roomId>|<text>`
-    * `CREATE_ROOM|<name>` / `JOIN_ROOM|<roomId>` / `LIST_ROOMS`
-    * `SYNC|<lastSeq>`
-  * **Server → Client:**
-    * `REGISTER_OK` | `LOGIN_OK|<id1>:<name1>,<id2>:<name2>`
-    * `ACK|<id>|<seq>`
-    * `MSG|<id>|<from>|<to>|<room>|<seq>|<ts>|<text>`
-    * `HISTORY_END|<count>` (sent after streaming missed `MSG|...` lines)
-    * `ROOM_OK|<id>` | `JOIN_OK` | `ROOMS|<id1>:<name1>,...` | `ERR|<reason>`
+### Before the demo
+- Delete old data for a clean start: `server/chat.db`, `server/chat.db-wal` and `server/chat.db-shm`.
+- Set every phone's auto-lock to 10 minutes. A locked phone can drop its connection.
+- Do one full run with the same laptop, phones and hotspot.
 
 ---
 
-## 3. Implemented Additional Functionalities
-
-In addition to all core requirements, we implemented the following **two additional functionalities** from the project specification:
-
-### 1. User Registration & Persistent Database Storage Across Devices
-* **Database Schema (`server/db.js`):** Uses Node's built-in synchronous SQLite engine (`node:sqlite`) in WAL mode (`PRAGMA journal_mode = WAL`) with foreign keys enabled (`PRAGMA foreign_keys = ON`).
-* **Security:** Passwords are never stored in plaintext. `registerUser()` generates a random 8-byte hex salt and hashes passwords using `crypto.scryptSync(pw, salt, 32)`. `loginUser()` verifies credentials using `crypto.timingSafeEqual()` to prevent timing attacks.
-* **Cross-Device & Offline Persistence:**
-  * All users, room memberships, and messages are stored permanently in `server/chat.db`.
-  * A user can log into the same account simultaneously from a laptop and a phone (`clients` maps each username to a `Set` of active sockets); outgoing messages are delivered to all active devices of both sender and recipient.
-  * Logging in from a brand-new device sends `sync` with `lastSeq = 0`, reconstructing the user's complete historical direct and group chat logs.
-
-### 2. Multi-User Group Chat Functionality
-* **Room Management (`rooms` & `room_members` tables):**
-  * Users can create named groups (`create_room`), list all available groups on the server (`list_rooms`), and join existing groups (`join_room`) via the mobile-friendly `+` modal in the UI (`client/index.html`).
-  * Creating a room wraps room creation and creator membership in an atomic SQLite transaction (`BEGIN` / `COMMIT` / `ROLLBACK`).
-* **Access Control & Broadcasting:**
-  * Before accepting a group message, `wsServer.js` queries `db.getRoomMembers(msg.room)` and rejects non-members with `not in room`.
-  * Validated group messages are persisted once with a single `seq` and fanned out to every online member's connected devices (`deliver()`), displaying the sender's username above each bubble in the UI.
-
----
-
-## 4. Repository Directory Structure
+## 2. Repository layout
 
 ```text
-├── client/
-│   ├── index.html          # Mobile-first responsive UI (Login, Chat List, Chat View, Room Modal)
-│   ├── style.css           # WhatsApp-inspired responsive CSS (safe-area insets, mobile/desktop split)
-│   └── app.js              # WebSocket JSON client, localStorage cache, outbox, exponential back-off
-├── server/
-│   ├── index.js            # Express static server, /metrics HTTP endpoint, graceful shutdown
-│   ├── wsServer.js         # WebSocket server, heartbeat ping/pong, routing, dedup & multi-device delivery
-│   ├── protocols.js        # Application-layer codecs (JSON and custom pipe-delimited Text)
-│   ├── db.js               # SQLite schema, scrypt auth, prepared statements, atomic transactions
-│   ├── metrics.js          # Real-time throughput, byte counters, active connection & RTT tracker
-│   └── chat.db             # Persistent SQLite database (auto-created on first run)
-├── tests/
-│   ├── dbTest.js           # Unit tests for auth, deduplication, sync, and group constraints
-│   ├── wsTest.js           # Integration tests across JSON & Text clients, offline sync, and multi-device
-│   ├── loadTest.js         # Automated benchmark script (2, 5, 20 clients across JSON & Text)
-│   └── loadTestResults.json# Recorded benchmark output
-└── README.md               # Project documentation & performance evaluation
+client/                 Web app (served by Express)
+  index.html            Screens: login, chat list, chat view, new chat/group popup
+  style.css             Mobile-first layout (one pane on phones, two on laptops)
+  protocols.js          Client codecs: JSON and text (encode / decode)
+  app.js                State, connection + reconnect, outbox/ACK, sync, rendering
+  metrics.html          Live metrics dashboard (polls /metrics every second)
+server/
+  index.js              Entry point: static files, GET /metrics, starts the WebSocket server
+  wsServer.js           Connections, heartbeat, login, routing, dedup, delivery to every device
+  protocols.js          Server codecs: JSON and text
+  db.js                 SQLite schema, password hashing, messages, rooms
+  metrics.js            Counters and per-second rates
+tests/
+  dbTest.js             Unit tests for db.js
+  wsTest.js             Integration tests over both protocols
+  loadTest.js           Performance measurement (Section 6)
+  loadTestResults.json  Results of the last load test
+docs/
+  report.pdf            Project report (3 pages)
 ```
 
 ---
 
-## 5. How to Run (Laptop Server & Mobile Phones)
+## 3. Architecture
 
-### Prerequisites
-* **Node.js v22.5.0 or higher** (required for the built-in `node:sqlite` module).
-* The laptop (server) and all mobile phones (clients) must be connected to the **same local Wi-Fi network** (ensure AP/client isolation is disabled on the router or mobile hotspot).
-
-### Step 1: Start the Server on the Laptop
-1. Open a terminal in the project root directory and install dependencies:
-   ```bash
-   npm install express ws
-   ```
-2. Start the server:
-   ```bash
-   node server/index.js
-   ```
-   You should see: `Server on port 3000`.
-3. Test locally on the laptop by opening a browser to:
-   * **Chat App:** `http://localhost:3000`
-   * **Live Server Metrics:** `http://localhost:3000/metrics`
-
-### Step 2: Find the Laptop's Local Wi-Fi IP Address
-* **Windows (Command Prompt / PowerShell):**
-  ```cmd
-  ipconfig
-  ```
-  Look under **Wireless LAN adapter Wi-Fi** for **IPv4 Address** (e.g., `192.168.1.15`).
-* **macOS / Linux (Terminal):**
-  ```bash
-  ifconfig | grep "inet "
-  # or on Linux:
-  ip -4 addr show
-  ```
-  Note the local network IP (typically `192.168.x.x` or `10.x.x.x`).
-
-*(Note: If phones cannot connect, allow Node.js / port `3000` through your laptop's firewall—e.g., Windows Defender Firewall → Allow an app through firewall).*
-
-### Step 3: Connect from Mobile Phones
-1. Ensure each phone is connected to the **same Wi-Fi network** as the laptop.
-2. Open Chrome (Android) or Safari (iOS) on the phone and navigate to:
-   ```text
-   http://<LAPTOP_IP>:3000
-   ```
-   *(Example: `http://192.168.1.15:3000`)*
-3. **Register & Chat:**
-   * Enter a username (letters, digits, `_`, `.`, `-`) and password, then tap **Register**.
-   * Tap **＋** in the top bar to start a direct chat by username, create a new group, or join an existing group.
-   * **Offline Sync Demo:** Turn on Airplane Mode on Phone B, send messages from Phone A, then turn Airplane Mode off on Phone B—the client automatically reconnects and syncs all missed messages without refreshing.
-
-### Step 4: Run Automated Tests & Benchmarks
-With `node server/index.js` running in one terminal, open a second terminal:
-```bash
-# 1. Database unit tests
-node tests/dbTest.js
-
-# 2. Cross-protocol WebSocket & multi-device integration tests
-node tests/wsTest.js
-
-# 3. Load test (2, 5, and 20 concurrent clients for JSON vs. Text)
-node tests/loadTest.js
-```
+- **Transport:** every client keeps one WebSocket (over TCP) to `ws://<laptop>:3000/?proto=json|text`. WebSocket keeps message boundaries, so one frame is always exactly one packet and two packets are never merged or split.
+- **Server is protocol-agnostic:** `server/protocols.js` decodes each frame into one internal packet `{ type, ...fields }`, and encodes replies in **the receiver's** protocol. `wsServer.js` only sees packets.
+- **Many devices per user:** `clients` is a `Map<username, Set<connection>>`. A message goes to every open device of the receiver and to the sender's other devices.
+- **Exactly-once delivery** (no loss, no duplicates):
+  - The client gives each message an id (`user-time-random`). It shows the message at once as pending (`…`) and keeps it in an **outbox** (saved in `localStorage`).
+  - The server saves the message in SQLite, then sends `ack {id, seq}`. Only an ACK removes a message from the outbox (`✓`). After any reconnect the outbox is sent again.
+  - A resent message has the same id. SQLite's `UNIQUE(sender, id)` rejects the copy, the server ACKs it again with the original `seq` and **does not deliver it again**.
+  - The client also keeps messages in a map keyed by `sender:id`, so it can never show a message twice.
+- **Offline sync:** every saved message gets a growing number `seq`. The client remembers the highest `seq` it has seen (`lastSeq`). After each login it sends `sync {lastSeq}` and gets every missed message (direct and group) in order.
+- **Order on screen:** messages are sorted by the server's `seq`, not by time, because the phone's and laptop's clocks can differ. Messages that are not yet ACKed go last.
+- **Fast reconnect after airplane mode** (`client/app.js`):
+  - The browser's `online` event (network is back) and `visibilitychange` event (phone unlocked) reconnect right away.
+  - A browser can keep a dead socket "open" for minutes, so the client also sends an app-level `ping` every 3 s. If nothing comes back within 3 s, it drops the socket and reconnects.
+  - Retries wait 0.5 s, 1 s, 2 s, then 3 s at most. A connection attempt that hangs for 5 s is abandoned.
+  - After it reconnects, the client logs in again with the saved credentials, syncs, and resends its outbox, with no user action.
+- **Dead phones on the server:** the server sends a WebSocket ping every 3 s and drops a socket that did not answer the previous one. A phone that vanished leaves the active-connection count within 3–6 s. A closed tab leaves at once. One socket closing only removes that socket, and all others keep working.
 
 ---
 
-## 6. Performance Evaluation
+## 4. Application-layer protocols
 
-**Setup:** `tests/loadTest.js` simulates clients connecting over WebSocket to the server on the same machine. Each client sends 50 direct messages (one every 50 ms) to the next client in a ring. Latency is measured from just before send until the recipient receives the message. Byte counts come from the server's `/metrics` endpoint. A warm-up run is discarded, and the table below shows a representative run.
+Both protocols carry the same packets and follow the same rules. Only the encoding differs.
 
-| Protocol | Clients | Avg Latency (ms) | p95 Latency (ms) | Throughput (msg/s) | Lost | Duplicates | Bytes In / Msg | Bytes Out / Msg |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **JSON** | 2 | 4.01 | 5.78 | 32.81 | 0 | 0 | 94.6 | 198.4 |
-| **JSON** | 5 | 4.83 | 8.52 | 81.66 | 0 | 0 | 94.6 | 198.4 |
-| **JSON** | 20 | 15.27 | 31.29 | 326.29 | 0 | 0 | 95.6 | 200.4 |
-| **Text** | 2 | 3.89 | 5.71 | 32.76 | 0 | 0 | 55.6 | 117.4 |
-| **Text** | 5 | 4.83 | 9.09 | 81.97 | 0 | 0 | 55.6 | 117.4 |
-| **Text** | 20 | 14.93 | 28.01 | 325.53 | 0 | 0 | 56.6 | 119.4 |
+### Rules (both protocols)
+1. Every packet except `register`, `login` and `ping` needs a logged-in connection. Otherwise the reply is `error "login first"`.
+2. Usernames: `A–Z a–z 0–9 _ . -`, 1–32 characters. Group names: the same plus space. Message ids: the same as usernames, up to 64 characters. These characters exclude `|`, `,` and `:`, so they can never break the text protocol.
+3. Message text: 1–4000 characters, any Unicode. It is stored and delivered byte-for-byte. Frames are limited to 64 KB.
+4. A message id must be unique **per sender**. Sending the same `(sender, id)` again is allowed (that is a retry). It is ACKed again but never delivered twice.
+5. The server answers each connection's requests in the order it received them. An ACK means the message is saved on disk.
+6. A group message is accepted only from a member of that group. A direct message is accepted only if the receiver exists.
+7. `seq` is a server-wide number that only grows. It is the order of messages and the sync cursor.
 
-### Key Findings
-1. **Latency:** Average end-to-end delivery latency remained ~4–5 ms for small groups (2–5 clients) and ~15 ms under 20 concurrent clients, well below human perception thresholds for real-time chat.
-2. **Protocol Comparison (JSON vs. Custom Text):**
-   * **Bandwidth Savings:** The pipe-delimited text protocol consumes **~41% fewer bytes** per message in both directions (`55.6 B` vs. `94.6 B` inbound; `117.4 B` vs. `198.4 B` outbound) by omitting JSON keys and quotation marks.
-   * **Speed vs. Extensibility Trade-off:** End-to-end latency is virtually identical (`3.89 ms` vs. `4.01 ms`), proving that the primary advantage of the custom text protocol is **network bandwidth efficiency**, whereas JSON offers easier schema extensibility.
-3. **Scalability & Reliability:** Scaling from 2 to 20 concurrent clients increased aggregate throughput 10× (from `~33 msg/s` to `~326 msg/s`) with **0 lost messages** and **0 duplicates**, validating SQLite WAL mode and per-sender `(sender, id)` deduplication under concurrent load.
+### Protocol A: JSON (`?proto=json`, default)
+One JSON object per WebSocket frame. Field order does not matter. Special characters are escaped by `JSON.stringify`.
+
+| Direction | Type | Example | Fields |
+|---|---|---|---|
+| C→S | `register` | `{"type":"register","username":"ali","password":"pw"}` | new account name, password |
+| C→S | `login` | `{"type":"login","username":"ali","password":"pw"}` | |
+| C→S | `message` (direct) | `{"type":"message","id":"ali-k3-x1","to":"mona","text":"hi"}` | `id` client id, `to` receiver |
+| C→S | `message` (group) | `{"type":"message","id":"ali-k4-x2","room":3,"text":"hi all"}` | `room` group id |
+| C→S | `sync` | `{"type":"sync","lastSeq":42}` | highest `seq` the client has |
+| C→S | `create_room` / `join_room` / `list_rooms` | `{"type":"create_room","name":"team"}` · `{"type":"join_room","room":3}` · `{"type":"list_rooms"}` | |
+| C→S | `ping` | `{"type":"ping"}` | liveness check |
+| S→C | `register_ok` / `login_ok` | `{"type":"login_ok","rooms":[{"id":3,"name":"team"}]}` | groups the user is in |
+| S→C | `ack` | `{"type":"ack","id":"ali-k3-x1","seq":57}` | id that was saved, its `seq` |
+| S→C | `message` | `{"type":"message","id":"…","from":"ali","to":"mona","room":null,"text":"hi","ts":1733390000000,"seq":57}` | `from` sender, `ts` server time (ms), `seq` order |
+| S→C | `history` | `{"type":"history","messages":[ …message objects… ]}` | reply to `sync`, oldest first |
+| S→C | `room_ok` / `join_ok` / `rooms` | `{"type":"room_ok","id":3}` · `{"type":"rooms","rooms":[…]}` | |
+| S→C | `pong` / `error` | `{"type":"error","text":"unknown recipient"}` | reason |
+
+### Protocol B: Text (`?proto=text`)
+One line per frame: `COMMAND|field1|field2|...`. Fields are positional, and an empty field means "none". **Free text (message body, password) is always the last field.** The receiver splits on `|` and joins everything after the fixed fields back together, so `|`, new lines, quotes and backslashes in a message survive with no escaping.
+
+| Direction | Command | Fields |
+|---|---|---|
+| C→S | `REGISTER\|user\|password` · `LOGIN\|user\|password` | |
+| C→S | `DM\|id\|to\|text` | direct message |
+| C→S | `ROOM\|id\|roomId\|text` | group message |
+| C→S | `SYNC\|lastSeq` | |
+| C→S | `CREATE_ROOM\|name` · `JOIN_ROOM\|roomId` · `LIST_ROOMS` · `PING` | |
+| S→C | `REGISTER_OK` · `LOGIN_OK\|id:name,id:name` | groups the user is in |
+| S→C | `ACK\|id\|seq` | |
+| S→C | `MSG\|id\|from\|to\|room\|seq\|ts\|text` | `to` empty for a group message, `room` empty for a direct one |
+| S→C | `HISTORY_END\|count` | sent after the `MSG` lines that answer a `SYNC` |
+| S→C | `ROOM_OK\|id` · `JOIN_OK` · `ROOMS\|id:name,...` · `PONG` · `ERR\|reason` | |
+
+### How the two differ
+
+| | JSON (A) | Text (B) |
+|---|---|---|
+| Format | Self-describing (field names in every packet) | Positional (meaning comes from the position) |
+| Size per chat message | 94.6 B up, 196.4 B down | 55.6 B up, 117.4 B down (**~41% smaller**) |
+| Special characters | Escaped by JSON (`\"`, `\n`, `\\`) | Not escaped. Free text is last, and names cannot contain `|` |
+| A list (sync reply) | One frame: `history` with an array | Many `MSG` frames + a `HISTORY_END` marker |
+| Adding a field | Easy, and old clients ignore it | Changes positions, so both sides must change together |
+| Parsing | `JSON.parse` (built in, strict) | `split('|')` per command (hand-written) |
+| Debugging | Easy to read, works with any JSON tool | Short, but you must know the field order |
+
+Latency is the same for both (Section 6). The real trade-off is **bandwidth against extensibility and safety**.
+
+---
+
+## 5. Additional features
+
+### Feature 1: Registration and persistent storage
+- **What it does:** users register and log in with a password. Every message, user and group is stored on disk, so a user who logs in on a new device gets the full history, and a server restart loses nothing.
+- **How it works:**
+  - Passwords are hashed with **scrypt** and a random 8-byte salt per user (`salt:hash` in `users.password_hash`). They are checked with `crypto.timingSafeEqual`. The plain password is never stored.
+  - **Main design decision: the server ACKs a message only after the SQLite `INSERT` has committed** (WAL mode). An accepted message is therefore always on disk. If the server crashes before the ACK, the client still has the message in its outbox and resends it.
+  - Each message row holds a global `seq` (`INTEGER PRIMARY KEY AUTOINCREMENT`). A new device sends `sync` with `lastSeq = 0` and gets every direct and group message it is part of, in order.
+- **Known limits:**
+  - Passwords travel over plain `ws://` (there is no TLS), so someone on the same Wi-Fi could sniff them.
+  - For auto-login after a refresh, the browser keeps the username and password in `localStorage`.
+  - No password change or reset, and no limit on login attempts.
+  - A single SQLite file on one server, so there is no replication. The history sent to a new device is not paged.
+
+### Feature 2: Group chat
+- **What it does:** a user creates a named group, others join it from the list, and a message sent to the group reaches every member on all their devices. Group messages never appear in one-to-one chats.
+- **How it works:**
+  - Tables `rooms(id, name)` and `room_members(room_id, username)`. Creating a group and adding its creator happen in one transaction.
+  - **Main design decision: one stored copy per group message, not one copy per member.** The row has `room_id` and no receiver. On send, the server reads the member list and pushes the message to each online member's sockets. On `sync`, a member gets the message because the query matches `room_id IN (my groups)`. An offline member therefore gets every missed group message exactly once, with no per-member inbox to keep in step.
+  - Only members can send to a group (`not in room` otherwise). The client files a message by `room`, so a message with a `room` goes to the group chat and never to a direct chat.
+- **Known limits:**
+  - Any logged-in user can see and join any group (no invites or approval).
+  - There is no leave and no kick. Group names are unique across the whole server.
+  - A new member sees the group's earlier history (by design).
+  - The member list is read from the database on every group message. That is fine for class-size groups but not tuned for very large ones.
+
+---
+
+## 6. Performance evaluation
+
+**Setup (method)**
+- `tests/loadTest.js` connects N simulated clients (N = 2, 5, 20) to the server, once with JSON and once with text.
+- Every client sends **50 direct messages**, one every 50 ms, to the next client in a ring. That is about 20 msg/s per client, all sending at the same time.
+- **Message size:** the text is `load test message <k>` (19–20 bytes). A full JSON packet is about 95 bytes.
+- **Distance:** server and clients run on the same laptop (loopback, `localhost`), so these numbers show the cost of the server and protocol, without Wi-Fi delay. Run `HOST=<laptop-ip> node tests/loadTest.js` from another machine to measure over Wi-Fi.
+- **Samples:** 100, 250 and 1000 messages per scenario. A warm-up run is not counted.
+- **Latency** is measured from just before `send()` to when the receiver gets the message. **Bytes** come from the server's `/metrics` counters, read before and after the run.
+
+**Results** (`tests/loadTestResults.json`)
+
+| Protocol | Clients | Messages | Avg latency (ms) | p95 (ms) | Max (ms) | Throughput (msg/s) | Lost | Dup | Bytes in / msg | Bytes out / msg |
+|:--|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|
+| JSON | 2 | 100 | 2.91 | 3.87 | 17.9 | 34.7 | 0 | 0 | 94.6 | 196.4 |
+| JSON | 5 | 250 | 4.21 | 8.76 | 36.3 | 85.5 | 0 | 0 | 94.6 | 196.4 |
+| JSON | 20 | 1000 | 11.79 | 22.85 | 29.5 | 348.0 | 0 | 0 | 95.6 | 199.5 |
+| Text | 2 | 100 | 2.19 | 3.26 | 7.1 | 34.5 | 0 | 0 | 55.6 | 117.4 |
+| Text | 5 | 250 | 6.18 | 27.92 | 66.4 | 87.4 | 0 | 0 | 55.6 | 117.4 |
+| Text | 20 | 1000 | 13.33 | 33.26 | 77.2 | 345.2 | 0 | 0 | 56.6 | 119.4 |
+
+**What the results mean**
+1. **Latency grows with the number of clients, not with the protocol.** The average goes from about 2–3 ms (2 clients) to about 12–13 ms (20 clients), because one Node.js thread handles every socket and also writes each message to SQLite. Even the worst p95 (33 ms) is far below the 1 s the rubric allows. JSON and text are within run-to-run noise of each other: encoding a ~100-byte packet takes microseconds, so the time goes to the network stack and the disk.
+2. **Throughput equals the offered load.** The clients offer about 17 msg/s each (the 50 ms gap plus timer overhead), and the server delivered all of it: 34.7, 85.5 and 348 msg/s for 2, 5 and 20 clients. It rises in step with the client count because the load rises. This shows the server was **not saturated** at 20 clients, not that it gets faster with more clients.
+3. **Bandwidth: text is about 41% smaller in both directions** (55.6 B against 94.6 B up, 117.4 B against 196.4 B down). This is the real difference between the protocols, because text leaves out the field names, braces and quotes. "Out" is larger than "in" because each message makes two packets (the ACK to the sender and the delivery to the receiver). It grows by 1 byte at 20 clients only because the usernames are longer.
+4. **Reliability:** 0 lost and 0 duplicated in all 2,700 messages.

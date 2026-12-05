@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>CSEN 503 – Real-Time Messaging System – Report</title>
+<!-- Source of docs/report.pdf. Regenerate (from the repo root) with:
+     "C:\Program Files\Google\Chrome\Application\chrome.exe" --headless --no-pdf-header-footer --print-to-pdf=docs/report.pdf docs/report.html
+     Rules: max 3 pages, 11 pt, single-spaced. -->
+<style>
+  @page { size: A4; margin: 14mm 15mm; }
+  * { box-sizing: border-box; }
+  body { font-family: Calibri, "Segoe UI", Arial, sans-serif; font-size: 11pt; line-height: 1.15; color: #111; margin: 0; }
+  h1 { font-size: 15pt; margin: 0 0 2pt; color: #0b5a50; }
+  h2 { font-size: 12.5pt; margin: 7pt 0 2pt; color: #0b5a50; border-bottom: 1px solid #0b5a50; }
+  h3 { font-size: 11pt; margin: 4pt 0 1pt; }
+  p { margin: 0 0 2pt; }
+  ul { margin: 0 0 2pt; padding-left: 14pt; }
+  li { margin: 0; }
+  code { font-family: Consolas, "Courier New", monospace; font-size: 11pt; }
+  table { border-collapse: collapse; width: 100%; margin: 2pt 0 3pt; font-size: 11pt; }
+  th, td { border: 1px solid #999; padding: 0 3pt; text-align: left; vertical-align: top; }
+  th { background: #e6f2f0; }
+  td.n, th.n { text-align: center; }
+  .sub { color: #444; margin-bottom: 3pt; }
+</style>
+</head>
+<body>
+
+<h1>Real-Time Client-Server Messaging System</h1>
+<p class="sub">CSEN 503 – Winter 2026 · Team: <b>Ahmed Eid, Marly Maged, Ahmed Ehab, Rany Rafik</b> · Repo: github.com/ahmedkeidd/Networks-Chatapp</p>
+
+<h2>1. System overview</h2>
+<ul>
+  <li><b>Server</b> (laptop): Node.js + Express (serves the web page) + <code>ws</code> (WebSocket over TCP) + SQLite (<code>node:sqlite</code>). Run: <code>npm install</code>, <code>npm start</code>.</li>
+  <li><b>Client</b>: a web app opened on each phone at <code>http://&lt;laptop-ip&gt;:3000</code>, with nothing to install. The protocol is picked on the login screen (<code>?proto=json</code> or <code>?proto=text</code>).</li>
+  <li><b>No loss, no duplicates</b>: client message id + outbox, resent until the server <b>ACKs after saving to disk</b>. The server dedups on <code>UNIQUE(sender,id)</code>. Every saved message gets a growing <code>seq</code>. After a reconnect, the client sends <code>sync(lastSeq)</code> and gets everything it missed. The screen is sorted by <code>seq</code>, not by phone clocks.</li>
+  <li><b>Liveness</b>: the server pings every 3 s and drops a socket that misses a ping. The client reconnects on the <code>online</code> event and also sends its own <code>ping</code> every 3 s (no reply in 3 s means reconnect).</li>
+  <li><b>Live metrics</b> at <code>/metrics.html</code> (updates every 1 s): active connections, online users, msg/s, bytes/s in and out, and average ping RTT over the last 10 s.</li>
+</ul>
+
+<h2>2. Application-layer protocols</h2>
+<h3>Common rules (both protocols)</h3>
+<ul>
+  <li>One packet per WebSocket frame, so packets are never merged or split. Max frame 64 KB, message text 1–4000 characters of any Unicode.</li>
+  <li>Only <code>register</code>, <code>login</code> and <code>ping</code> work before login. Anything else gets <code>error "login first"</code>.</li>
+  <li>Names and ids use only <code>A-Z a-z 0-9 _ . -</code> (groups also allow a space), so they can never contain <code>|</code> <code>,</code> <code>:</code>.</li>
+  <li>A message id is unique per sender. A repeated <code>(sender,id)</code> is a retry: it is ACKed again with the same <code>seq</code> but never delivered twice.</li>
+  <li>Requests on a connection are answered in order. <b>ACK = saved on disk.</b> Group messages are accepted only from members, and direct messages only to existing users.</li>
+</ul>
+<h3>Protocol A – JSON (<code>?proto=json</code>)</h3>
+<ul>
+  <li><b>Format:</b> one JSON object per frame with a <code>type</code> field. Special characters are escaped by JSON.</li>
+</ul>
+<table>
+  <tr><th>Type (direction)</th><th>Fields and meaning</th></tr>
+  <tr><td><code>register</code>, <code>login</code> (C→S)</td><td><code>username</code>, <code>password</code>. Replies: <code>register_ok</code>, or <code>login_ok{rooms:[{id,name}]}</code> (the user's groups)</td></tr>
+  <tr><td><code>message</code> (C→S)</td><td><code>id</code> client id; <code>to</code> receiver (direct) <i>or</i> <code>room</code> group id; <code>text</code></td></tr>
+  <tr><td><code>ack</code> (S→C)</td><td><code>id</code> of the saved message and its <code>seq</code></td></tr>
+  <tr><td><code>message</code> (S→C)</td><td><code>id, from, to, room, text</code>; <code>ts</code> server time (ms); <code>seq</code> global order</td></tr>
+  <tr><td><code>sync</code> → <code>history</code></td><td><code>lastSeq</code> = highest seq the client has. Reply: <code>messages:[…]</code>, oldest first</td></tr>
+  <tr><td><code>create_room{name}</code>, <code>join_room{room}</code>, <code>list_rooms</code></td><td>Replies: <code>room_ok{id}</code>, <code>join_ok</code>, <code>rooms{rooms:[{id,name}]}</code></td></tr>
+  <tr><td><code>ping</code> → <code>pong</code>; <code>error</code></td><td>Liveness check; <code>error{text}</code> = reason (e.g. <code>unknown recipient</code>)</td></tr>
+</table>
+<h3>Protocol B – Text (<code>?proto=text</code>)</h3>
+<ul>
+  <li><b>Format:</b> <code>COMMAND|field|field|…</code>. Fields are positional, and an empty field means none. <b>Free text (message, password) is always the last field</b>: the receiver splits on <code>|</code> and re-joins the rest, so <code>|</code>, new lines, quotes and <code>\</code> need no escaping.</li>
+</ul>
+<table>
+  <tr><th>Client → Server</th><th>Server → Client</th></tr>
+  <tr><td><code>REGISTER|user|pw</code>, <code>LOGIN|user|pw</code></td><td><code>REGISTER_OK</code>, <code>LOGIN_OK|id:name,id:name</code></td></tr>
+  <tr><td><code>DM|id|to|text</code>, <code>ROOM|id|roomId|text</code></td><td><code>ACK|id|seq</code>; <code>MSG|id|from|to|room|seq|ts|text</code> (<code>to</code> empty for groups, <code>room</code> empty for direct)</td></tr>
+  <tr><td><code>SYNC|lastSeq</code></td><td>one <code>MSG|…</code> frame per missed message, then <code>HISTORY_END|count</code></td></tr>
+  <tr><td><code>CREATE_ROOM|name</code>, <code>JOIN_ROOM|id</code>, <code>LIST_ROOMS</code>, <code>PING</code></td><td><code>ROOM_OK|id</code>, <code>JOIN_OK</code>, <code>ROOMS|id:name,…</code>, <code>PONG</code>, <code>ERR|reason</code></td></tr>
+</table>
+<h3>How the two protocols differ</h3>
+<ul>
+  <li><b>Self-describing vs positional:</b> JSON carries field names in every packet, while text gets the meaning from the position.</li>
+  <li><b>Size:</b> text is <b>~41% smaller</b> per chat message (55.6 B vs 94.6 B up, 117.4 B vs 196.4 B down).</li>
+  <li><b>Special characters:</b> JSON escapes them (<code>\"</code>, <code>\n</code>, <code>\\</code>). Text needs no escaping because free text is last and names exclude <code>|</code>.</li>
+  <li><b>Lists:</b> JSON sends a sync reply as one frame with an array. Text has no arrays, so it streams <code>MSG</code> frames and ends with <code>HISTORY_END</code>.</li>
+  <li><b>Extensibility:</b> a new JSON field is ignored by old clients. A new text field shifts positions, so both sides must change together.</li>
+  <li>Both can run at the same time. The server decodes each into the same internal packet and encodes replies in the <b>receiver's</b> protocol, so JSON and text phones chat with each other.</li>
+</ul>
+
+<h2>3. Additional features</h2>
+<h3>Feature 1 – Registration and persistent storage</h3>
+<ul>
+  <li><b>What it does:</b> register and log in with a password. All users, groups and messages are kept in SQLite, so a second device gets the full history and a server restart loses nothing.</li>
+  <li><b>How it works:</b> passwords are hashed with <b>scrypt</b> plus a random salt per user and checked with <code>timingSafeEqual</code>. Plain passwords are never stored. <b>Main design decision: the server sends the ACK only after the SQLite insert commits</b> (WAL mode). An accepted message is therefore always on disk, and an un-ACKed one is still in the client's outbox and gets resent. A new device sends <code>sync(0)</code> and gets every message it is part of.</li>
+  <li><b>Known limits:</b> passwords travel over plain <code>ws://</code> (no TLS), and the browser keeps the password in <code>localStorage</code> for auto-login. There is no password reset and no limit on login attempts. Everything is one SQLite file on one server.</li>
+</ul>
+<h3>Feature 2 – Group chat</h3>
+<ul>
+  <li><b>What it does:</b> create a named group, others join it from a list, and a message to the group reaches every member on every device. Group messages never appear in one-to-one chats.</li>
+  <li><b>How it works:</b> tables <code>rooms</code> and <code>room_members</code>. Creating a group and adding its creator happen in one transaction. <b>Main design decision: one stored copy per group message</b> (row with <code>room_id</code>, no receiver), not one per member. Online members get it pushed at send time. An offline member gets it on <code>sync</code> because the query matches <code>room_id IN (my groups)</code>, so every missed group message arrives exactly once. Only members may send.</li>
+  <li><b>Known limits:</b> any user can join any group (no invites). There is no leave or kick. Group names are unique server-wide. New members see earlier history. The member list is read from the database on every group message.</li>
+</ul>
+
+<h2>4. Performance evaluation</h2>
+<ul>
+  <li><b>Setup:</b> <code>tests/loadTest.js</code>. N = 2, 5 and 20 clients, each sending 50 direct messages (one per 50 ms) to the next client in a ring, all at the same time, for each protocol.</li>
+  <li><b>Details:</b> message text is 19–20 bytes (a ~95-byte JSON packet). Server and clients are on the same laptop (loopback), so the numbers measure the server and protocol without Wi-Fi delay. There are 100, 250 and 1000 samples per run, and a warm-up run is discarded.</li>
+  <li><b>Measured:</b> latency from send to receive, throughput (messages delivered per second), and bytes per message from the server's <code>/metrics</code> counters.</li>
+</ul>
+<table>
+  <tr><th>Protocol</th><th class="n">Clients</th><th class="n">Msgs</th><th class="n">Avg lat. (ms)</th><th class="n">p95 (ms)</th><th class="n">Throughput (msg/s)</th><th class="n">Bytes in / msg</th><th class="n">Bytes out / msg</th><th class="n">Lost / Dup</th></tr>
+  <tr><td>JSON</td><td class="n">2</td><td class="n">100</td><td class="n">2.91</td><td class="n">3.87</td><td class="n">34.7</td><td class="n">94.6</td><td class="n">196.4</td><td class="n">0 / 0</td></tr>
+  <tr><td>JSON</td><td class="n">5</td><td class="n">250</td><td class="n">4.21</td><td class="n">8.76</td><td class="n">85.5</td><td class="n">94.6</td><td class="n">196.4</td><td class="n">0 / 0</td></tr>
+  <tr><td>JSON</td><td class="n">20</td><td class="n">1000</td><td class="n">11.79</td><td class="n">22.85</td><td class="n">348.0</td><td class="n">95.6</td><td class="n">199.5</td><td class="n">0 / 0</td></tr>
+  <tr><td>Text</td><td class="n">2</td><td class="n">100</td><td class="n">2.19</td><td class="n">3.26</td><td class="n">34.5</td><td class="n">55.6</td><td class="n">117.4</td><td class="n">0 / 0</td></tr>
+  <tr><td>Text</td><td class="n">5</td><td class="n">250</td><td class="n">6.18</td><td class="n">27.92</td><td class="n">87.4</td><td class="n">55.6</td><td class="n">117.4</td><td class="n">0 / 0</td></tr>
+  <tr><td>Text</td><td class="n">20</td><td class="n">1000</td><td class="n">13.33</td><td class="n">33.26</td><td class="n">345.2</td><td class="n">56.6</td><td class="n">119.4</td><td class="n">0 / 0</td></tr>
+</table>
+<ul>
+  <li><b>Metric 1 – Latency:</b> it grows with the number of clients (about 2–3 ms at 2 clients, 12–13 ms at 20), because one Node.js thread serves every socket and writes each message to SQLite. Worst p95 is 33 ms, far below 1 s. JSON and text are within run-to-run noise: encoding ~100 bytes takes microseconds, and the time goes to the network stack and the disk.</li>
+  <li><b>Metric 2 – Throughput:</b> it equals the offered load (about 17 msg/s per client), so 34.7, 85.5 and 348 msg/s for 2, 5 and 20 clients. It rises because the load rises. The server was <b>not saturated</b> at 20 clients, and all 2,700 messages arrived with 0 lost and 0 duplicated.</li>
+  <li><b>Metric 3 – Bandwidth per message:</b> text is ~41% smaller in both directions because it has no field names, braces or quotes. This is the real difference between the protocols. "Out" is about twice "in" because each message makes an ACK to the sender plus a delivery to the receiver.</li>
+</ul>
+
+</body>
+</html>

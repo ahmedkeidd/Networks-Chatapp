@@ -1,3 +1,12 @@
+/* Application-layer codecs. Each one turns raw WebSocket text into the internal packet
+ * shape ({ type, ...fields }) and back, so wsServer.js never cares which protocol a client uses.
+ *  - json: one JSON object per WebSocket frame.
+ *  - text: one "COMMAND|field|field|..." line per frame. Free text (message body, password)
+ *          is always the LAST field, so a "|" inside it is kept by re-joining the rest.
+ * WebSocket frames keep message boundaries, so no packet is ever merged with or split from another.
+ */
+
+// One chat message in the text protocol (empty field = no value)
 function line(m) {
   return `MSG|${m.id}|${m.from}|${m.to || ''}|${m.room || ''}|${m.seq}|${m.ts}|${m.text}`;
 }
@@ -33,6 +42,8 @@ const text = {
         return { type: 'message', id: p[1], room: Number(p[2]), text: p.slice(3).join('|') };
       case 'LIST_ROOMS':
         return { type: 'list_rooms' };
+      case 'PING':
+        return { type: 'ping' };
       default:
         throw new Error('unknown command');
     }
@@ -55,6 +66,8 @@ const text = {
         return [...packet.messages.map(line), `HISTORY_END|${packet.messages.length}`];
       case 'rooms':
         return [`ROOMS|${packet.rooms.map((r) => `${r.id}:${r.name}`).join(',')}`];
+      case 'pong':
+        return ['PONG'];
       default:
         return [`ERR|${packet.text}`];
     }

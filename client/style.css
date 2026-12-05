@@ -17,8 +17,8 @@ body {
   color: var(--text); background: #f4f4f4; font-size: 16px; /* 16px stops iOS zooming into inputs */
 }
 .hidden { display: none !important; }
-button, input { font: inherit; }
-input {
+button, input, textarea, select { font: inherit; }
+input, textarea {
   padding: .7rem .8rem; border: 1px solid var(--border); border-radius: 10px;
   width: 100%; background: #fff;
 }
@@ -94,6 +94,15 @@ header {
 .msg .who { font-size: .75rem; font-weight: 700; color: var(--green-d); }  /* sender name in groups */
 .msg .meta { font-size: .68rem; color: var(--muted); text-align: right; }  /* time + status tick */
 .msg.failed .meta { color: #c0392b; }
+
+/* Message box: grows with its content up to 120px (see autosize() in app.js) */
+#msgInput { flex: 1; resize: none; max-height: 120px; line-height: 1.3; }
+#sendForm button { align-self: flex-end; }
+
+/* Protocol picker on the login screen, and the protocol tag next to my name */
+.proto { display: flex; align-items: center; justify-content: space-between; gap: .5rem; color: var(--muted); font-size: .9rem; }
+.proto select { padding: .4rem; border: 1px solid var(--border); border-radius: 8px; background: #fff; }
+.tag { margin-left: .4rem; font-size: .7rem; padding: .05rem .4rem; border-radius: 6px; background: rgba(255,255,255,.25); text-transform: uppercase; }
 
 /* Input bar; padding-bottom keeps it above the iPhone home indicator */
 #sendForm {

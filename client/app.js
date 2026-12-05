@@ -1,4 +1,4 @@
-/* Chat client (JSON protocol over WebSocket).
+/* Chat client (JSON or text protocol over WebSocket).
  *
  * Key ideas (these are what you explain in the oral defense):
  *  - Every message has a client-generated id. The server dedups per (sender, id),
@@ -8,6 +8,10 @@
  *    is re-sent (same ids, so the server ignores any it already saved).  -> no loss
  *  - We keep lastSeq (highest server sequence number we have seen). After login we send
  *    {type:'sync', lastSeq} and the server replies with everything we missed.
+ *  - Messages are ordered by the server's seq number, not by clocks (phone and laptop clocks differ).
+ *  - Dead connections (airplane mode) are detected by an app-level ping and by the browser's
+ *    online/visibility events, then we reconnect, log in again and sync.
+ *  - The wire format is chosen with ?proto=json (default) or ?proto=text. See client/protocols.js.
  *  - Messages, lastSeq and outbox are kept in localStorage per user, so a refresh keeps the chat.
  *
  * File layout: state -> helpers -> storage -> connection -> incoming packets
@@ -20,12 +24,23 @@ const NAME_OK = /^[A-Za-z0-9_.-]{1,32}$/;      // usernames
 const ROOM_OK = /^[A-Za-z0-9_. -]{1,32}$/;     // group names
 const $ = (id) => document.getElementById(id); // shortcut for getElementById
 
+// Which application-layer protocol this page speaks (codecs are in protocols.js)
+const PROTO = new URLSearchParams(location.search).get('proto') === 'text' ? 'text' : 'json';
+const CODEC = CODECS[PROTO];
+
+// Liveness timings (milliseconds)
+const PROBE_EVERY = 3000;     // send an app-level ping this often
+const PROBE_TIMEOUT = 3000;   // no reply within this time = connection is dead (worst case ~6 s)
+const CONNECT_TIMEOUT = 5000; // a connection attempt that hangs this long is abandoned
+const MAX_BACKOFF = 3000;     // longest wait between reconnect attempts
+
 // ---state
 // Everything the app knows lives in this one object.
 const S = {
   ws: null, connected: false, loggedIn: false,
   user: null, pass: null,          // kept in memory so we can log in again after a reconnect
   lastSeq: 0,                      // highest server seq we have received
+  lastRx: 0,                       // time of the last packet received (for the liveness check)
   msgs: new Map(),                 // key (from:id) -> message object. A Map = automatic dedup
   outbox: [],                      // keys of own messages the server has not ACKed yet
   inflight: [],                    // keys sent on THIS socket, waiting for ack/error (FIFO)
@@ -42,6 +57,8 @@ const S = {
 const keyOf = (m) => m.from + ':' + m.id;
 // Which chat a message belongs to: a group, or the OTHER person in a direct chat.
 const chatOf = (m) => (m.room != null ? 'r:' + m.room : 'u:' + (m.from === S.user ? m.to : m.from));
+// Order of messages: by server seq. Messages not yet acked (seq null) go last.
+const order = (a, b) => (a.seq ?? Infinity) - (b.seq ?? Infinity) || a.ts - b.ts;
 
 // ---helpers
 let toastTimer;
@@ -90,33 +107,72 @@ function load() {
 /** Open the WebSocket. Called at start and again after every disconnect. */
 function connect() {
   clearTimeout(S.retryTimer);
-  // The protocol is chosen with the query string; this client always speaks JSON.
-  const ws = new WebSocket('ws://' + location.host + '/?proto=json');
+  CODEC.reset();
+  const ws = new WebSocket('ws://' + location.host + '/?proto=' + PROTO);
   S.ws = ws;
 
+  // A connection attempt that hangs (e.g. network just came back) is abandoned and retried.
+  setTimeout(() => { if (S.ws === ws && ws.readyState === 0) reconnectNow(); }, CONNECT_TIMEOUT);
+
   ws.onopen = () => {
-    S.connected = true; S.retry = 0; updateConn();
+    S.connected = true; S.retry = 0; S.lastRx = Date.now(); updateConn();
     // If we were logged in before the drop, log in again automatically.
     if (S.user && S.pass) sendRaw({ type: 'login', username: S.user, password: S.pass });
-    else setAuthStatus('Connected. Log in or register.');
+    else setAuthStatus('Connected (' + PROTO + '). Log in or register.');
   };
-  ws.onmessage = (e) => { try { onPacket(JSON.parse(e.data)); } catch (err) { console.error(err); } };
+  ws.onmessage = (e) => {
+    if (ws !== S.ws) return;                               // a replaced socket: ignore
+    S.lastRx = Date.now();
+    try { for (const p of CODEC.decode(e.data)) onPacket(p); } catch (err) { console.error(err); }
+  };
   ws.onclose = () => {
+    if (ws !== S.ws) return;                               // an old socket closing late: ignore (must stay first)
     S.connected = false; S.loggedIn = false; S.inflight = []; updateConn();
-    if (ws !== S.ws) return;                               // an old socket closing: ignore
-    const wait = Math.min(10000, 500 * 2 ** S.retry++);    // exponential back-off: 0.5s, 1s, 2s ... max 10s
+    const wait = Math.min(MAX_BACKOFF, 500 * 2 ** S.retry++);  // back-off: 0.5s, 1s, 2s, 3s, 3s ...
     S.retryTimer = setTimeout(connect, wait);
     if (!S.user) setAuthStatus('Disconnected. Retrying…', true);
   };
   ws.onerror = () => ws.close();
 }
-/** Send a packet as JSON. Returns false if the socket is not open. */
+/** Drop the current socket (even if it looks open) and connect again right now. */
+function reconnectNow() {
+  clearTimeout(S.retryTimer);
+  const old = S.ws;
+  if (old) {                                               // detach handlers so the old socket can't touch our state
+    old.onopen = old.onmessage = old.onclose = old.onerror = null;
+    try { old.close(); } catch { /* already closed */ }
+  }
+  S.connected = false; S.loggedIn = false; S.inflight = []; S.retry = 0; updateConn();
+  connect();
+}
+/** Send a packet in the chosen protocol. Returns false if the socket is not open. */
 function sendRaw(p) {
-  if (S.ws && S.ws.readyState === 1) { S.ws.send(JSON.stringify(p)); return true; }
+  if (S.ws && S.ws.readyState === 1) { S.ws.send(CODEC.encode(p)); return true; }
   return false;
 }
 /** Update the green/red connection dot. */
 function updateConn() { $('conn').classList.toggle('on', S.connected && S.loggedIn); }
+
+/**
+ * Liveness check. After airplane mode the browser may still think the socket is open.
+ * We send a ping; if nothing at all comes back in PROBE_TIMEOUT, the socket is dead -> reconnect.
+ */
+function probe() {
+  if (!S.loggedIn || !S.ws || S.ws.readyState !== 1) return;
+  const ws = S.ws, sentAt = Date.now();
+  sendRaw({ type: 'ping' });
+  setTimeout(() => { if (ws === S.ws && S.lastRx < sentAt) reconnectNow(); }, PROBE_TIMEOUT);
+}
+setInterval(probe, PROBE_EVERY);
+// The network came back: don't wait for timers, reconnect immediately.
+window.addEventListener('online', reconnectNow);
+// The network went away: show it at once; new messages wait in the outbox.
+window.addEventListener('offline', () => { S.loggedIn = false; updateConn(); });
+// Phone unlocked / app brought back to the front: check the connection immediately.
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState !== 'visible') return;
+  if (!S.ws || S.ws.readyState > 1) reconnectNow(); else probe();
+});
 
 // ---incoming packets
 /** Handle every packet from the server, by its "type". */
@@ -131,7 +187,8 @@ function onPacket(p) {
       if (!S.user) return;
       S.loggedIn = true; updateConn();
       for (const r of p.rooms) S.rooms.set(r.id, r.name);
-      localStorage.setItem('chat:session', JSON.stringify({ u: S.user, p: S.pass })); // auto-login after refresh
+      try { localStorage.setItem('chat:session', JSON.stringify({ u: S.user, p: S.pass })); } // auto-login after refresh
+      catch { /* storage disabled: user just logs in again after a refresh */ }
       showApp();
       sendRaw({ type: 'list_rooms' });
       sendRaw({ type: 'sync', lastSeq: S.lastSeq });  // ask for everything we missed while offline
@@ -175,6 +232,8 @@ function onPacket(p) {
       break;
     }
 
+    case 'pong': break;                       // reply to our liveness ping (S.lastRx already updated)
+
     case 'error': onError(p.text); break;
   }
 }
@@ -192,7 +251,14 @@ function onError(text) {
     } else if (m) setTimeout(flushOutbox, 2000);         // temporary failure: try again shortly
     return toast(text);
   }
-  if (!S.loggedIn) setAuthStatus(text === 'login failed' ? 'Wrong username or password' : text, true);
+  if (text === 'login failed') {
+    // Wrong password: forget these credentials so reconnects don't keep retrying them.
+    S.user = S.pass = null;
+    try { localStorage.removeItem('chat:session'); } catch { /* ignore */ }
+    $('app').classList.add('hidden'); $('auth').classList.remove('hidden');
+    return setAuthStatus('Wrong username or password', true);
+  }
+  if (!S.loggedIn) setAuthStatus(text, true);
   toast(text);
 }
 
@@ -254,7 +320,7 @@ function doLogin(username, password) {
 }
 /** Forget the session and go back to the login screen. */
 function logout() {
-  localStorage.removeItem('chat:session');
+  try { localStorage.removeItem('chat:session'); } catch { /* ignore */ }
   S.user = S.pass = null; S.loggedIn = false; S.active = null;
   S.ws.close();                              // the server drops our session; connect() reopens a clean socket
   $('app').classList.add('hidden'); $('auth').classList.remove('hidden');
@@ -268,21 +334,23 @@ function logout() {
 function showApp() {
   $('auth').classList.add('hidden'); $('app').classList.remove('hidden');
   $('me').textContent = S.user;
+  $('protoTag').textContent = PROTO;
   renderAll();
 }
 /** Display name of a chat key: '# group' for groups, the username for direct chats. */
 function chatName(c) { return c.startsWith('r:') ? '# ' + (S.rooms.get(Number(c.slice(2))) || c) : c.slice(2); }
-/** All messages of one chat, oldest first. */
+/** All messages of one chat, oldest first (server order). */
 function chatMsgs(c) {
-  return [...S.msgs.values()].filter((m) => chatOf(m) === c).sort((a, b) => a.ts - b.ts);
+  return [...S.msgs.values()].filter((m) => chatOf(m) === c).sort(order);
 }
 function renderAll() { renderChatList(); renderMessages(); }
 
 /** Draw the list of chats, most recently active first, with last-message preview and unread badge. */
 function renderChatList() {
   const keys = [...S.peers].map((u) => 'u:' + u).concat([...S.rooms.keys()].map((r) => 'r:' + r));
-  const last = {}; keys.forEach((k) => { const l = chatMsgs(k).pop(); last[k] = l; });
-  keys.sort((a, b) => (last[b]?.ts || 0) - (last[a]?.ts || 0));
+  const last = {}; keys.forEach((k) => { last[k] = chatMsgs(k).pop(); });
+  const rank = (k) => (last[k] ? (last[k].seq ?? Number.MAX_SAFE_INTEGER) : -1);   // newest message = highest seq
+  keys.sort((a, b) => rank(b) - rank(a));
   const ul = $('chatList'); ul.textContent = '';
   $('emptyList').classList.toggle('hidden', keys.length > 0);
   for (const k of keys) {
@@ -290,7 +358,9 @@ function renderChatList() {
     if (k === S.active) li.className = 'active';
     const av = el('div', 'avatar', chatName(k).replace('# ', '')[0].toUpperCase());  // first letter as avatar
     const info = el('div', 'info');
-    info.append(el('div', 'name', chatName(k)), el('div', 'preview', last[k] ? last[k].text : 'No messages yet'));
+    const pv = el('div', 'preview', last[k] ? last[k].text : 'No messages yet');
+    pv.dir = 'auto';
+    info.append(el('div', 'name', chatName(k)), pv);
     li.append(av, info);
     if (S.unread[k]) li.append(el('span', 'badge', S.unread[k]));
     li.onclick = () => openChat(k);
@@ -308,7 +378,9 @@ function renderMessages() {
     const mine = m.from === S.user;
     const d = el('div', 'msg' + (mine ? ' mine' : '') + (m.failed ? ' failed' : ''));
     if (isRoom && !mine) d.append(el('div', 'who', m.from));       // show sender name in groups
-    d.append(document.createTextNode(m.text));                     // text node, not innerHTML: no HTML injection
+    const body = el('div', 'body', m.text);                        // textContent, not innerHTML: no HTML injection
+    body.dir = 'auto';                                             // Arabic shows right-to-left, English left-to-right
+    d.append(body);
     const time = new Date(m.ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
     // status: … sending, ✓ saved on server, ⚠ failed
     d.append(el('div', 'meta', time + (m.failed ? ' ⚠ not sent' : m.pending ? ' …' : mine ? ' ✓' : '')));
@@ -361,11 +433,24 @@ $('registerBtn').onclick = () => {
 };
 $('logoutBtn').onclick = logout;
 $('backBtn').onclick = () => { S.active = null; $('app').classList.remove('chat-open'); renderAll(); };
+
+// Message box: a <textarea>, so messages can have several lines.
+// Computer: Enter sends, Shift+Enter = new line. Phone: Enter = new line, use the Send button.
+const touchDevice = matchMedia('(pointer: coarse)').matches;
+function autosize() {
+  const t = $('msgInput'); t.style.height = 'auto'; t.style.height = Math.min(t.scrollHeight, 120) + 'px';
+}
+$('msgInput').addEventListener('input', autosize);
+$('msgInput').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.shiftKey && !touchDevice && !e.isComposing) {
+    e.preventDefault(); $('sendForm').requestSubmit();
+  }
+});
 $('sendForm').onsubmit = (e) => {
   e.preventDefault();
-  const t = $('msgInput').value.trim();
-  if (!t) return;
-  $('msgInput').value = ''; sendMessage(t);
+  const t = $('msgInput').value;                 // sent exactly as typed (only an all-blank message is ignored)
+  if (!t.trim()) return;
+  $('msgInput').value = ''; autosize(); sendMessage(t);
 };
 // "＋" button: refresh the group list from the server, then show the popup
 $('newBtn').onclick = () => { sendRaw({ type: 'list_rooms' }); renderRoomList(); $('dlg').showModal(); };
@@ -385,6 +470,9 @@ $('createForm').onsubmit = (e) => {
   S.pending = { kind: 'create', name }; $('roomName').value = '';
   sendRaw({ type: 'create_room', name });
 };
+// Protocol switch on the login screen: reload the page with ?proto=json or ?proto=text
+$('protoSel').value = PROTO;
+$('protoSel').onchange = () => { location.search = '?proto=' + $('protoSel').value; };
 
 // ---start
 (function init() {

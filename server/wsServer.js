@@ -4,6 +4,9 @@ const metrics = require('./metrics');
 const protocols = require('./protocols');
 
 const MAX_TEXT = 4000;
+// Heartbeat: a socket that misses one ping is dropped, so a phone that vanished
+// (airplane mode, closed tab without a FIN) leaves the active count within 3-6 s.
+const HEARTBEAT_MS = 3000;
 const clients = new Map(); // username -> Set of client objects (one per device)
 
 // Encode with the client's own protocol and send
@@ -79,7 +82,13 @@ const handlers = {
       : { type: 'error', text: 'cannot join room' });
   },
 
-  // NEW: lets a client discover room ids so it can join them
+  // App-level liveness check from the client (see probe() in client/app.js).
+  // A browser cannot see WebSocket ping frames, so the client sends its own ping and expects a pong.
+  ping(client) {
+    send(client, { type: 'pong' });
+  },
+
+  // Lets a client discover room ids so it can join them
   list_rooms(client) {
     send(client, { type: 'rooms', rooms: db.listRooms() });
   },
@@ -120,7 +129,7 @@ const handlers = {
   }
 };
 
-const PUBLIC = new Set(['register', 'login']);
+const PUBLIC = new Set(['register', 'login', 'ping']); // allowed before login
 
 function handle(client, msg) {
   if (!msg || !Object.hasOwn(handlers, msg.type)) return fail(client, 'unknown type');
@@ -131,7 +140,7 @@ function handle(client, msg) {
 function startWsServer(server) {
   const wss = new WebSocketServer({ server, maxPayload: 64 * 1024 });
 
-  // Heartbeat: ping every 15s, drop sockets that never answered; also measures RTT
+  // Heartbeat: ping every HEARTBEAT_MS, drop sockets that never answered; also measures RTT
   const heartbeat = setInterval(() => {
     for (const s of wss.clients) {
       if (!s.isAlive) { s.terminate(); continue; }
@@ -139,7 +148,7 @@ function startWsServer(server) {
       s.pingSent = Date.now();
       s.ping();
     }
-  }, 15000);
+  }, HEARTBEAT_MS);
 
   wss.on('connection', (socket, req) => {
     const proto = new URL(req.url, 'http://localhost').searchParams.get('proto');

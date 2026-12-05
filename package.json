@@ -1,10 +1,14 @@
 {
   "name": "networks-chatapp",
   "version": "1.0.0",
-  "description": "",
-  "main": "index.js",
+  "description": "Real-time client-server chat (CSEN 503): WebSocket server with JSON and text application-layer protocols, SQLite storage and group chat",
+  "main": "server/index.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "start": "node server/index.js",
+    "test": "node tests/dbTest.js && node tests/wsTest.js",
+    "test:db": "node tests/dbTest.js",
+    "test:ws": "node tests/wsTest.js",
+    "test:load": "node tests/loadTest.js"
   },
   "repository": {
     "type": "git",
@@ -21,5 +25,8 @@
   "dependencies": {
     "express": "^5.3.0",
     "ws": "^8.23.0"
+  },
+  "engines": {
+    "node": ">=22.13.0"
   }
 }

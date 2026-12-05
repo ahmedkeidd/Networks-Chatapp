@@ -96,6 +96,30 @@ function check(name, condition) {
   await wait(200);
   check('bad packet does not crash server', a.inbox.some((m) => m.includes('bad request')));
 
+  // encapsulation: the TA's nasty test message must arrive byte-for-byte, across both protocols
+  // (\\n and \\t below are the two typed characters "\" + "n", not a newline; \n and \t are real ones)
+  const nasty = 'مرحبا "quoted" \'single\' {braces} [x] a|b|c back\\slash literal \\n and \\t\nsecond line\n\tthird: done';
+  a.socket.send(JSON.stringify({ type: 'message', id: 'n1' + suffix, to: bob, text: nasty }));
+  b2.socket.send(`DM|n2${suffix}|${alice}|${nasty}`);
+  await wait(300);
+  const textMsg = b2.inbox.find((m) => m.startsWith(`MSG|n1${suffix}|`));
+  const jsonMsg = a.inbox.map((m) => { try { return JSON.parse(m); } catch { return {}; } }).find((m) => m.id === 'n2' + suffix);
+  check('special characters json -> text unchanged', textMsg && textMsg.split('|').slice(7).join('|') === nasty);
+  check('special characters text -> json unchanged', jsonMsg && jsonMsg.text === nasty);
+
+  // burst: 20 numbered messages back to back, each must arrive once, in order, none merged
+  for (let i = 1; i <= 20; i++) a.socket.send(JSON.stringify({ type: 'message', id: `b${i}_${suffix}`, to: bob, text: String(i) }));
+  await wait(500);
+  const burst = b2.inbox.filter((m) => m.startsWith('MSG|b')).map((m) => m.split('|').slice(7).join('|'));
+  check('burst of 20: no loss, no duplicates, in order', burst.join(',') === Array.from({ length: 20 }, (_, i) => i + 1).join(','));
+
+  // app-level ping (used by the web client to detect a dead connection)
+  a.socket.send(JSON.stringify({ type: 'ping' }));
+  b2.socket.send('PING');
+  await wait(200);
+  check('json ping -> pong', a.inbox.some((m) => m.includes('"pong"')));
+  check('text PING -> PONG', b2.inbox.includes('PONG'));
+
   const stats = await (await fetch('http://localhost:3000/metrics')).json();
   console.log('metrics:', stats);
   process.exit(0);
