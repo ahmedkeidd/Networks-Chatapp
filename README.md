@@ -1,4 +1,4 @@
-# Real-Time Client-Server Messaging System (CSEN 503)
+# Kalemny Shokran: Real-Time Client-Server Messaging System (CSEN 503)
 
 **Team:** Ahmed Eid, Marly Maged, Ahmed Ehab, Rany Rafik
 
@@ -108,21 +108,22 @@ docs/
   - After it reconnects, the client logs in again with the saved credentials, syncs, and resends its outbox, with no user action.
 - **Dead phones on the server:** the server sends a WebSocket ping every 3 s and drops a socket that did not answer the previous one. A phone that vanished leaves the active-connection count within 3–6 s. A closed tab leaves at once. One socket closing only removes that socket, and all others keep working.
 
-### User interface ("Neon Wave")
-- An 80s synthwave theme: night sky, striped sun, a moving neon grid and palm silhouettes. Everything is drawn with CSS/SVG, with **no images or web fonts**, so it loads instantly even on a hotspot with no internet. Animations stop if the phone's "reduce motion" setting is on.
+### User interface ("Kalemny Shokran")
+- A clean black-and-white design in the style of ride-hailing apps: bold type, black buttons, grey inputs, popups that slide up from the bottom on phones, and black pop-up notices at the bottom. The login page has a black panel with an animated dashed "route" line beside the form.
+- **No images or web fonts**, so it loads instantly even on a hotspot with no internet. Animations are short and stop if the phone's "reduce motion" setting is on.
 - **Phones:** one screen at a time (chat list, then the conversation). **Laptops:** both panes side by side.
 - **Chat list:**
-  - a separate chat log per user and per group, with a coloured avatar (the same colour for a name on every device)
+  - a separate chat log per user and per group (round black avatars for people, grey squares for groups)
   - last-message preview and time
   - unread badge and the unread total in the tab title
   - a search box
 - **Conversation:**
   - day separators and a pop-in animation for new messages only
-  - sender names in groups, each in that user's own colour
+  - sender names above each message in groups
   - status ticks: `…` sending, `✓` saved on the server, `⚠` failed
   - multi-line messages that are shown exactly as typed (`white-space: pre-wrap`, `textContent`, so no HTML injection)
   - Arabic shown right-to-left automatically (`dir="auto"`)
-- **Connection feedback:** a green or red dot and an **"Offline · reconnecting…"** banner while the connection is down. Messages typed meanwhile stay queued and send by themselves.
+- **Connection feedback:** a green or red dot, and a black **"Offline · reconnecting…"** banner while the connection is down. Messages typed meanwhile stay queued and send by themselves.
 - **Protocol picker** on the login screen, and a JSON / TEXT tag next to your name.
 
 ---

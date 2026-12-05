@@ -363,7 +363,7 @@ function hue(name) {
   for (const ch of name) h = (h * 31 + ch.codePointAt(0)) % 360;
   return h;
 }
-/** Avatar element: first letter on a neon gradient; groups get a rounded square. */
+/** Avatar element: first letter of the name; groups get a rounded square. */
 function avatar(c, cls = 'avatar') {
   const name = chatName(c).replace('# ', '');
   const a = el('div', cls + (c.startsWith('r:') ? ' group' : ''), (name[0] || '?').toUpperCase());
@@ -410,9 +410,9 @@ function renderChatList() {
     li.onclick = () => openChat(k);
     ul.append(li);
   });
-  // unread total in the browser tab title, e.g. "(3) Neon Wave"
+  // unread total in the browser tab title, e.g. "(3) Kalemny Shokran"
   const unread = Object.values(S.unread).reduce((a, b) => a + b, 0);
-  document.title = (unread ? '(' + unread + ') ' : '') + 'Neon Wave';
+  document.title = (unread ? '(' + unread + ') ' : '') + 'Kalemny Shokran';
 }
 
 let renderedChat = null;          // which chat is on screen (to know when it changed)

@@ -3,55 +3,45 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Server Metrics</title>
+  <title>Kalemny Shokran · Metrics</title>
   <!-- Live server dashboard. Polls GET /metrics once per second (no page reload needed). -->
   <style>
-    /* Same neon theme as the chat app (see style.css) */
-    :root { --night: #0d0221; --pink: #ff2a6d; --magenta: #d300c5; --cyan: #05d9e8; --text: #f6eaff; --muted: #a99cc8; --card: rgba(26, 11, 61, .7); }
+    /* Same black & white style as the chat app (see style.css) */
+    :root { --g50: #f6f6f6; --g100: #eeeeee; --g200: #e2e2e2; --g500: #757575; --green: #06c167; --red: #e11900; }
     * { box-sizing: border-box; }
-    body { margin: 0; min-height: 100vh; font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color: var(--text);
-      background: radial-gradient(ellipse at 50% 120%, #4a1067 0%, #1d0846 45%, var(--night) 75%) fixed;
-      background-color: var(--night); }
-    body::before { content: ''; position: fixed; inset: auto 0 0 0; height: 40vh; pointer-events: none; opacity: .35;
-      background-image: linear-gradient(rgba(255, 42, 109, .6) 1px, transparent 1px), linear-gradient(90deg, rgba(5, 217, 232, .5) 1px, transparent 1px);
-      background-size: 40px 40px; transform: perspective(300px) rotateX(60deg); transform-origin: bottom; }
-    header { position: relative; padding: .9rem 1.2rem; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: .5rem;
-      background: rgba(13, 2, 33, .85); }
-    header::after { content: ''; position: absolute; left: 0; right: 0; bottom: 0; height: 2px; background: linear-gradient(90deg, var(--cyan), var(--pink), var(--magenta));
-      box-shadow: 0 0 10px var(--pink); }
-    header h1 { margin: 0; font-size: 1.3rem; font-style: italic; font-weight: 900; letter-spacing: .04em;
-      background: linear-gradient(#fff 0%, #ffe7fb 40%, #ff7ac6 52%, #9b5cff 53%, #ffd6f5 100%); -webkit-background-clip: text; background-clip: text; color: transparent;
-      filter: drop-shadow(0 0 8px rgba(255, 42, 109, .7)); }
-    #status { font-size: .85rem; color: var(--muted); }
-    #status::before { content: ''; display: inline-block; width: .6rem; height: .6rem; border-radius: 50%; background: var(--pink); margin-right: .4rem; box-shadow: 0 0 8px var(--pink); }
-    #status.live::before { background: #39ff88; box-shadow: 0 0 8px #39ff88; }
-    main { position: relative; padding: 1.2rem 1rem 2rem; max-width: 1150px; margin: 0 auto; }
+    body { margin: 0; font-family: "Helvetica Neue", Helvetica, Arial, system-ui, sans-serif; background: #fff; color: #000; -webkit-font-smoothing: antialiased; }
+    header { background: #000; color: #fff; padding: 1rem 1.4rem; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: .5rem; }
+    header h1 { margin: 0; font-size: 1.25rem; letter-spacing: -.02em; }
+    header h1 span { color: #afafaf; font-weight: 400; }
+    #status { font-size: .85rem; color: #afafaf; }
+    #status::before { content: ''; display: inline-block; width: .55rem; height: .55rem; border-radius: 50%; background: var(--red); margin-right: .45rem; }
+    #status.live::before { background: var(--green); }
+    main { padding: 1.4rem 1.2rem 2rem; max-width: 1150px; margin: 0 auto; }
     .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: .8rem; }
-    .tile { background: var(--card); border: 1px solid rgba(5, 217, 232, .3); border-radius: 14px; padding: .9rem 1rem;
-      backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px); transition: border-color .3s; }
-    .tile .label { color: var(--muted); font-size: .74rem; text-transform: uppercase; letter-spacing: .08em; }
-    .tile .value { font-size: 2rem; font-weight: 800; font-variant-numeric: tabular-nums; margin-top: .2rem; }
-    .tile .unit { font-size: .85rem; color: var(--muted); font-weight: 400; }
-    .tile.big { border-color: rgba(255, 42, 109, .5); box-shadow: 0 0 16px rgba(255, 42, 109, .2); }
-    .tile.big .value { color: #fff; text-shadow: 0 0 10px rgba(255, 42, 109, .9), 0 0 24px rgba(255, 42, 109, .5); }
+    .tile { background: var(--g50); border-radius: 12px; padding: 1rem 1.1rem; transition: background .3s; }
+    .tile .label { color: var(--g500); font-size: .8rem; font-weight: 600; }
+    .tile .value { font-size: 2.1rem; font-weight: 700; letter-spacing: -.02em; font-variant-numeric: tabular-nums; margin-top: .2rem; }
+    .tile .unit { font-size: .9rem; color: var(--g500); font-weight: 400; }
+    .tile.big { background: #000; color: #fff; }
+    .tile.big .label, .tile.big .unit { color: #afafaf; }
     .flash { animation: flash .7s; }
-    @keyframes flash { from { border-color: var(--cyan); box-shadow: 0 0 22px rgba(5, 217, 232, .7); } }
-    h2 { font-size: .8rem; margin: 1.5rem 0 .6rem; color: var(--cyan); text-transform: uppercase; letter-spacing: .14em; text-shadow: 0 0 8px rgba(5, 217, 232, .7); }
+    @keyframes flash { from { box-shadow: inset 0 0 0 3px var(--green); } }
+    h2 { font-size: 1.2rem; margin: 1.8rem 0 .7rem; letter-spacing: -.02em; }
     svg { width: 100%; height: 90px; display: block; overflow: visible; }
-    .chart { background: var(--card); border: 1px solid rgba(255, 42, 109, .3); border-radius: 14px; padding: .6rem 1rem; }
-    .chart .label { color: var(--muted); font-size: .8rem; }
+    .chart { background: var(--g50); border-radius: 12px; padding: .7rem 1.1rem; }
+    .chart .label { color: var(--g500); font-size: .8rem; font-weight: 600; }
     .charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: .8rem; }
     .tablewrap { overflow-x: auto; }
-    table { width: 100%; border-collapse: collapse; background: var(--card); border-radius: 14px; overflow: hidden; font-variant-numeric: tabular-nums; }
-    th, td { padding: .55rem .8rem; text-align: right; border-bottom: 1px solid rgba(255, 255, 255, .08); white-space: nowrap; }
-    th:first-child, td:first-child { text-align: left; }
-    th { font-size: .74rem; color: var(--cyan); text-transform: uppercase; letter-spacing: .06em; }
+    table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+    th, td { padding: .65rem .8rem; text-align: right; border-bottom: 1px solid var(--g200); white-space: nowrap; }
+    th:first-child, td:first-child { text-align: left; font-weight: 700; }
+    th { font-size: .8rem; color: var(--g500); }
     @media (prefers-reduced-motion: reduce) { .flash { animation: none; } }
   </style>
 </head>
 <body>
   <header>
-    <h1>NEON WAVE · live server metrics</h1>
+    <h1>Kalemny Shokran <span>· live server metrics</span></h1>
     <span id="status">connecting…</span>
   </header>
   <main>
@@ -71,8 +61,8 @@
 
     <h2>Last 60 seconds</h2>
     <div class="charts">
-      <div class="chart"><div class="label">Active connections</div><svg id="chartConn" data-color="#05d9e8" viewBox="0 0 300 90" preserveAspectRatio="none"></svg></div>
-      <div class="chart"><div class="label">Messages per second</div><svg id="chartMsg" data-color="#ff2a6d" viewBox="0 0 300 90" preserveAspectRatio="none"></svg></div>
+      <div class="chart"><div class="label">Active connections</div><svg id="chartConn" data-color="#000000" viewBox="0 0 300 90" preserveAspectRatio="none"></svg></div>
+      <div class="chart"><div class="label">Messages per second</div><svg id="chartMsg" data-color="#06c167" viewBox="0 0 300 90" preserveAspectRatio="none"></svg></div>
     </div>
 
     <h2>Per protocol</h2>
@@ -97,8 +87,8 @@
       const max = Math.max(1, ...values);
       // newest value on the right edge; plot area y = 16..88 so the line never covers the label
       const pts = values.map((v, i) => `${300 - (values.length - 1 - i) * (300 / (HISTORY - 1))},${88 - (v / max) * 72}`).join(' ');
-      svg.innerHTML = `<text x="2" y="10" font-size="9" fill="#a99cc8">max ${max}</text>` +
-        `<polyline points="${pts}" fill="none" stroke="${svg.dataset.color}" stroke-width="2.5" vector-effect="non-scaling-stroke" style="filter:drop-shadow(0 0 3px ${svg.dataset.color})"/>`;
+      svg.innerHTML = `<text x="2" y="10" font-size="9" fill="#757575">max ${max}</text>` +
+        `<polyline points="${pts}" fill="none" stroke="${svg.dataset.color}" stroke-width="2.5" vector-effect="non-scaling-stroke"/>`;
     }
 
     /** Update one number; it flashes yellow when it changes so the TA sees it react. */
